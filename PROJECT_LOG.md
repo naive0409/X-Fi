@@ -1186,6 +1186,7 @@ CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python pc_csi_d
 ```
 
 ### 12.5a 首轮小实验（10 房间对照版，保留）：{pc, none, onehot} 预训练 ≈ 数小时/run
+```
 CUDA_VISIBLE_DEVICES=<卡A> conda run -n xfi --no-capture-output python pc_csi_pretrain.py \
     --config configs/pc_jepa_base.yaml --run-name PC_pc_interp
 CUDA_VISIBLE_DEVICES=<卡B> conda run -n xfi --no-capture-output python pc_csi_pretrain.py \
@@ -1233,3 +1234,43 @@ CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python pc_csi_d
   | PC_probe_none（冻结） | 4.09 | 4.01 | 3.2% |
   **判门**：**PG2 过（方向）**——probe pc 3.86 < none 4.09（mean −5.6%），幅度 modest 与预注册一致（CSI 已隐含场景身份，同分布增益本就不该大）。**评估期错配首现正向信号（对比 Phase B D47 的逐位噪声）**：错配使 probe 3.86→4.29（+11%）——定位头确实在消费 pc tokens 的几何内容，不是摆设。**SSL 预训练红利大**：ft(pc) 1.19 vs scratch 1.79 = **误差 −33%**、%<1m 51.6% vs 29.4%（+22pp）——大语料下"从零 vs 预训练"差距显著（Phase A G1 的点云版复现）。probe(3.86) ≪ ft(1.19)：冻结表征的定位信息不可线性直读，需适配——与 Phase B"probe 低估表征质量"一致。**PG3/PG4 待补**（对应下游未跑）：PG3 需 PC_ft_onehot（对照 PC_ft_sionna 1.19）；PG4 需 PC_shuffled_sionna 预训组的下游（shuffled 预训侧区分度已弱化，见 D58，以下游为准）。**下一批命令**：`fp_finetune --pretrained ./pc_checkpoints/PC_onehot_sionna/last.pth --epochs 20 --run-name PC_ft_onehot_sionna`、`fp_probe --pretrained ./pc_checkpoints/PC_onehot_sionna/last.pth --epochs 20 --run-name PC_probe_onehot_sionna`、`fp_finetune --pretrained ./pc_checkpoints/PC_shuffled_sionna/last.pth --epochs 20 --run-name PC_ft_shuffledpre_sionna`。
 - **D59b shuffled-pretrain 下游报错修复（2026-11-29，人工执行遇错，agent 修复+验证）**：`PC_ft_shuffledpre_sionna` 启动即 AssertionError——shuffled 预训 ckpt 内嵌 config 的 `scene_mode: shuffled` 被下游原样透传给 `PCSIJEPA`（其只接受 pc/onehot/none）。修复：`pc_csi_downstream_fp.py` 架构加载处把嵌入值 'shuffled' 归一化为 'pc'（shuffled 只描述训练期数据置换，模型本体是 pc 结构；已用真实 ckpt CPU strict 加载验证）。**同因排查**：预训练脚本侧构建时本就做了同款归一化（scene_mode='pc' if == 'shuffled'），故四组预训练不受影响；onehot ckpt 的嵌入值合法，前两条命令不受影响。人工只需重跑第三条命令。
+- **D60 PG3/PG4 终判：同分布轴正式证伪（2026-11-29，人工执行）**：
+  | 条目 | mean m | median m | %<1m |
+  |:--|:--|:--|:--|
+  | PC_ft_onehot（PG3 对照） | **1.14** | **0.92** | **55.5%** |
+  | PC_ft（pc） | 1.19 | 0.97 | 51.6% |
+  | PC_ft_shuffledpre（PG4） | 1.19 | 0.98 | 51.4% |
+  | PC_probe_onehot | 4.02 | 3.93 | 3.4% |
+  **PG3 未过**：onehot ft 1.14m ≤ pc ft 1.19m（onehot 反而略优 −0.05m / %<1m +3.9pp）——同分布下游"场景 id 查表"已吃满全部可学信息，点云几何零净贡献；probe 侧 pc 3.86 < onehot 4.02（−4%）但同处冻结不可直读区间。**PG4 未过（平局）**：shuffledpre ft 1.19 = pc ft 1.19——与 D58 机理一致（同族语料错配无冲突，shuffled 预训≈pc 预训）。**与 Phase B-v2 的镜像**：同分布轴第二次证伪（BG3→PG3），"CSI+坐标在 120 万同族样本上直接可学、id 查表已够"的结构性原因不变。**仍站得住的正向证据**：评估期错配 +11%（D59，pc tokens 被真实消费）与 ft vs scratch −33%（SSL 红利）——但均不构成"点云优于 id"。
+  **下一步改序（等价于 Phase B 的 c→主场迁移逻辑）**：同分布轴已两次榨干，**④ 跨生成家族迁移（sionna→rooms10）升为下一个决定性实验**（零新预训练，直接复用 PC_pc_sionna/PC_none_sionna ckpt）——跨家族时 id 查表结构性失效（10 rooms 的 id 未在预训练词表内；pc 的几何 patch 编码对任何新几何仍有效），是 pc 应当赢的第一个战场；③ 族内 loso 降级（2500 同族场景留 2 个的泛化 gap 结构性地小，弱检验）。判定预注册：④ 中 pc-probe ≥ none-probe（零样本）→ "几何先验带得走"成立；pc-ft ≥ none-ft → 适配增益。
+- **D61 ④ 跨生成家族迁移结果：平局（2026-11-29，人工执行）**：sionna 预训 ckpt 零样本迁到 10 rooms（头在 rooms10 train 块 4320 样本上训、test 块 480 上测）——PC_probe_sionna2rooms10 mean 2.87m / median 2.85 / %<1m 9.2% vs PC_probe_none2rooms10 **2.88 / 2.84 / 8.8%**：差 1cm，噪声内平局。**预注册判读兑现为"未支持"**：pc ≥ none 在字面上成立（2.87≤2.88）但幅度无意义——"几何先验带得走"未获证据；同时 pc 支路也没伤害迁移（结构上 pc tokenizer 对任意新几何可用，与 onehot 的词表外随机 embedding 形成机制差异，但该差异未转化为精度）。逐房间看两者互有胜负（room10: 1.29 vs 1.86；room4: 2.68 vs 2.17）。**Phase PC 预注册矩阵现状**：PG1✓ PG2✓(modest) PG3✗ PG4✗ ④平局——环境条件化在"同分布"与"跨家族"两个轴上都未显示精度价值，尽管 D59 错配 +11% 证明 tokens 被消费。**判读的关键缺口**：2.87m 是"家族迁移退化"还是"4320 样本本来就只买得到这个水平"？无 10 rooms 本域参照无法归因——§12.5a 本域参照（10 房间原生预训练+下游，预训练仅分钟级）升为下一步；机制杠杆（P2 路径统计辅助、geo_dropout、干净 vs 传感几何）列 PG6 待人工决策。
+- **D62 本域参照排程（2026-11-29，D61 的归因缺口）**：新增 `configs/pc_jepa_rooms10{,_none,_onehot}.yaml`（逐键复制唯 scene_mode；rooms10 本域 4320 快照、预训练 100 epochs 仅 ~12 min）。命令（预训练三组三卡并行 + 下游 probe 各一条，下游默认 100 epochs——rooms10 上 8 步/epoch，全程分钟级）：预训 `pc_csi_pretrain.py --config configs/pc_jepa_rooms10{,_none,_onehot}.yaml --run-name PC_{pc,none,onehot}_rooms10`；下游 `pc_csi_downstream_fp.py --method fp_probe --pretrained ./pc_checkpoints/PC_<组>_rooms10/last.pth --config configs/pc_eval_fp_mirror_rooms10.yaml --run-name PC_probe_<组>_rooms10`（注意：**下游 config 已是 rooms10 单语料，预训练 ckpt 内嵌架构自动恢复**）。判读预注册：本域 probe 的 {pc, none, onehot} 排序回答"id 在本域是否够用 + pc 本域是否有增量"；同时 PC_pc_rooms10/PC_none_rooms10 的 ft 版可作为 ④ 的"本域上界"参照（若本域 ft ≈ 2.9m 则 ④ 的 2.87m 只是数据量天花板而非迁移退化）。
+- **D63 本域参照 + 分组分析：④ 改判"无迁移损失"（2026-11-29，人工执行）**：
+  **本域参照（rooms10 原生预训练 100ep + probe，4320/480）**：pc 2.83m（%<1m 12.3%）/ none 2.91（10.0%）/ onehot 2.75（19.4%）——**④ 的 2.87/2.88m ≈ 本域 2.75–2.91m：跨家族 probe 无迁移损失**（2.8–2.9m 就是"4320 样本 + 冻结表征"协议的天花板，D61 的归因缺口关闭）。本域 onehot 仍最强（%<1m 19.4% 但 median 3.19 重尾）——id 捷径在本域依旧成立，PG3 结论小数据端旁证。预训练健康（scene_std pc 0.70/onehot 0.79，val ev 0.985–0.992）。
+  **分组分析（2500 场景，pc−none 每场景 probe 误差差，D59 数据零成本复用）**：整体 mean −0.232m、57% 场景 pc 更优——PG2 的 modest 增益是**全谱一致**的。①**与 LOS 无关**（corr=−0.006；全 NLOS 839 场景 −0.211m vs 高 LOS −0.244m）——"几何在 NLOS 才值钱"的直觉不成立：仿真 CSI 的位置信息不因 NLOS 缺失（多径仍携带几何），与 7.68MHz 小带宽下 CSI→位置可直接回归一致。②**与难度负相关**（corr( none误差, pc−none )=−0.478）：pc 在 none 已经好的简单场景增益更大（−0.244m@高LOS 亦是简单场景），**在难场景不救命**——条件化是"锦上添花"而非"雪中送炭"，这与 ft vs probe 的巨大落差（1.19 vs 3.86）共同指向：**难样本的瓶颈在表征-定位的适配容量，不在信息缺失**。
+  **Phase PC 预注册矩阵终局**：PG1✓ PG2✓(modest、全谱、LOS 无关) PG3✗ PG4✗ ④无迁移损失平局。**决策菜单（待人工）**：(a) PG6 机制杠杆一轮（P2 路径统计辅助——唯一未动用的物理监督；干净 vs 传感几何；geo_dropout）；(b) 叙事收笔——"任务无关 SSL 基座红利 −33%（大语料）+ 环境条件化被消费（错配 +11%）但无精度增量（两轴）"的诚实负结果 + 与 Phase B 的镜像结构，本身就是条件化信息含量的边界刻画；(c) 转向数据假设——现语料 7.68MHz/同族配方可能系统性压缩了"几何独特信息"，宽带（wide 口径已同 solve 生成，csi_wide.npz 全量在库）零生成成本的子研究：同协议宽带 vs 窄带下游对比，直接检验"带宽是不是条件化价值的前置条件"。
+
+### 12.7 阶段小结、下游数据盘点与决策菜单终局（2026-11-29，D64）
+
+**判门记分牌（下游任务统一为 WiFi 定位 XY 回归；欧氏误差）**：
+
+| 门 | 检验问题 | 预训练数据 | 下游数据 | 结果 |
+|:--|:--|:--|:--|:--|
+| PG1 | SSL 预训练健康性 | sionna 2500 场景 | —（预训练诊断） | ✅ 四组健康（D58）；shuffled 预训未复现错配污染（同族语料） |
+| PG2 | 同分布点云增益 | 同上 | sionna 留出 120K 快照 | ✅ probe 3.86<4.09m（−5.6%，57% 场景更优；ft 侧未跑） |
+| PG3 | pc > onehot（成色核心门） | 同上 | 同上 | ❌ onehot ft 1.14 ≤ pc 1.19m（D60） |
+| PG4 | 几何特异性（错配预训） | 同上 | 同上 | ❌ 平局 1.19=1.19（同族错配无冲突，D58/D60） |
+| ④(代 PG5) | 跨生成家族迁移 | sionna | dataset_10rooms（4320/480） | 平局 2.87 vs 2.88m；本域参照 2.75–2.91m → 改判"无迁移损失"（D61/D63） |
+| PG5 | 族内 leave-scenes-out | — | — | 降级未跑（2500 同族留 2 个 gap 结构性小） |
+| PG6 | 机制消融（P2/干净几何/geo_dropout/dual） | — | — | 未执行（P1 已证无区分度；P2 实现未启用） |
+
+**三个横跨性洞察**：① SSL 基座红利真实且大——ft(pc) 1.19m vs scratch 1.79m = 误差 −33%、%<1m +22pp（Phase A G1 的点云版复现）；② 条件化被消费但不增值——评估期错配 +11% 证明 pc tokens 被用，但 onehot 查表/错配预训/跨家族三个方向都拿不到超过"背场景答案"的精度；③ 增益与 NLOS 无关（corr=−0.006，"几何在遮挡时才值钱"不成立）、与难度负相关（corr=−0.478，锦上添花不雪中送炭——难样本瓶颈在适配容量非信息缺失）。
+
+**下游数据盘点与 level6 状态**：下游用过 sionna（同分布）与 dataset_10rooms（跨家族 + 本域参照）；**level6 从未使用**——卡在三件事：① 指纹系↔map.pcd 外参（人工核实中，硬前置）；② CSI 适配（ESP32 64 子载波 → tokenizer 的 config 变体）；③ TX 语义映射（1 手机发 / 4 ESP32 收 → 多链路行表示）。外参就绪后，level6（真实 CSI + 真实 SLAM 点云 + 515 点定位标签）是"预训练→真实部署"叙事的最后拼图与最强的迁移检验。
+
+**决策菜单终局（经 2026-11-29 人工评注修订）**：
+- ~~(c) 宽带子研究~~ **出局**（人工决策：实际采不到宽带数据，宽带下才成立的结论无用；条件化必须在 7.68MHz 部署口径下成立才有意义）。
+- **(a) 升级为"P2 富物理监督"（当前唯一未被证伪的假设，调研支持）**：把"点云→传播规律"从自发涌现改为**显式监督**。调研（2026-11-29）：NeRF²（MobiCom'23，几何→信号连续神经场，实测监督）、Mi et al. 2024（**点云 + 深度学习直接预测 mmWave 逐径参数**——与 P2 同思路的最接近工作）、RadioUNet 族与数字孪生 RT 监督（几何→pathloss/信道统计）、WWM（RT 语料隐式监督）。我们的生成库径级真值（26 径系数/时延）在 solve 时已算出，只需导出进 sidecar（生成侧小改 + 239 重跑；或先内存态小规模验证判别力）。P1 已证无区分度（pc/onehot/shuffled 同降至 0.331，D58）——**富目标（逐径时延谱/径数/LOS 概率）才是判别性的**：onehot 没有几何，背不下逐径谱。
+- **(b) 叙事收笔**（不变）：SSL 红利 −33% + 条件化被消费但两轴无增量 + "锦上添花不雪中送炭"的边界刻画，与 Phase B 镜像——条件化信息含量的诚实负结果本身可发。
+- **新增路径：level6 接入**（等外参）——(a)/(b) 之后的共同下游，把结论推向真实世界。
+- **建议顺序**：P2 富监督先小规模验证判别力（onehot 应背不下逐径谱）→ 239 重导出 sidecar + 全量重训 {pc,none,onehot} → ④/level6 重测迁移；若 P2 仍无区分度 → (b) 收笔。

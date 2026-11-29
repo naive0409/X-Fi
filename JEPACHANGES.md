@@ -178,3 +178,11 @@ G1：A1-ft > A1-scratch ≥3pp 且低标签差距扩大（SSL 信号）；G2：A
 对照组方法论延续：onehot（防场景查表）+ shuffled（错配检测）+ none（CSI-only 下界）；
 P1 槽位=频带（防查表）；P1/P2 目标只取前 90% 快照（零泄漏）。判门 PG1–PG6 见
 PROJECT_LOG §12.4（预注册）。
+
+### 13b. Phase PC 执行期增补（D56–D64，2026-11-28/29）
+
+- `configs/pc_jepa_rooms10{,_none,_onehot}.yaml`（10 房间本域参照三组，逐键复制唯 scene_mode/数据源）、`configs/pc_eval_fp_mirror_rooms10.yaml`（④ 跨家族下游，rooms10 单语料）、`sionna_gen/smoke_rooms10*.yaml`（冒烟配置）。
+- `csi_jepa/pc_data.py`：PCSceneCorpus 增 `include_rooms10` 显式闸门（防 config 未写 rooms10_root 时误混源——D56 实测 2510=10+2500 的教训）。
+- `pc_csi_downstream_fp.py`：shuffled-pretrain ckpt 的内嵌 `scene_mode: shuffled` 加载时归一化为 `pc`（D59b——shuffled 只是训练期数据置换，模型本体是 pc 结构）。
+- `rt_runner.py`：cir 不落盘（用户决策），per-snapshot 信道元数据在 link_summary.csv；`--bandwidth` 改为 preset 查表（不再改写 cfg.delta_f_hz 污染另一口径）。
+- 决策菜单终局与判门记分牌见 PROJECT_LOG §12.7（D64）：PG1✓ PG2✓(modest) PG3✗ PG4✗ ④无迁移损失；(c) 宽带出局（人工决策），主线候选 = P2 富物理监督（调研支持）→ 迁移重测 / level6（等外参）。
