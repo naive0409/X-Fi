@@ -197,6 +197,11 @@ def main():
             model_cfg.update({k: emb[k] for k in
                               ('dim', 'depth', 'num_heads', 'ffn_dim', 'dropout',
                                'scene_mode', 'n_patches', 'geo_dropout') if k in emb})
+            # 'shuffled' 只描述预训练期的数据置换，模型本体是 pc 结构（PCSIJEPA 无
+            # shuffled 分支）——shuffled-pretrain ckpt 的下游默认按 pc 构建
+            if model_cfg.get('scene_mode') == 'shuffled':
+                model_cfg['scene_mode'] = 'pc'
+                print("embedded scene_mode 'shuffled' -> 'pc' (model body is pc)")
             print(f"architecture from checkpoint ({args.pretrained}, epoch {ckpt.get('epoch')})")
     if args.scene_mode is not None and args.method in ('fp_probe', 'fp_finetune'):
         model_cfg['scene_mode'] = 'pc' if args.scene_mode == 'shuffled' else args.scene_mode

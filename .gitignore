@@ -153,26 +153,31 @@ data/
 
 test.ipynb
 
+# Coding Agent
 .claude/
 .zcode/
+
+# Paper
 paper/
+
+# Git Repo
 sionna/
 sionna-rt/
-sionna_dataset/
-sionna_dataset.tar*
 
+# Link (ln -s)
 XRF55_HAR/csi_eval_results
 XRF55_HAR/csi_jepa_checkpoints
 XRF55_HAR/jepa_checkpoints
 XRF55_HAR/jepa_eval_results
-XRF55_HAR/xfi_baseline_runs/
+XRF55_HAR/xfi_baseline_runs
 XRF55_HAR/dloc_checkpoints
 XRF55_HAR/dloc_eval_results
-XRF55_HAR/pc_checkpoints/
-XRF55_HAR/pc_eval_results/
+XRF55_HAR/pc_checkpoints
+XRF55_HAR/pc_eval_results
 
+# Dataset
 floorplan_dataset
 3D_dataset
-
-XRF55_HAR/paper/3643543.pdf
+sionna_dataset
+sionna_dataset.tar*
 

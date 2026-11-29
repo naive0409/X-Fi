@@ -1,8 +1,8 @@
 seed: 3407
 data:
-  rooms10_root: ../3D_dataset/dataset_10rooms
+  sionna_root: ../sionna_dataset/dataset   # 主语料（2500 场景，2026-11-28 到位）
   env_cache: ../data/rooms10_cache
-  sionna_root: null            # 大规模生成库就位后填（如 ../sionna_dataset/dataset）
+  rooms10_root: null           # 需要混入 10 房间对照语料时打开
   snr_tier: 20                 # estimated_csi 的 SNR 档（10/20/30/0）
   batch_size: 512
   num_workers: 4

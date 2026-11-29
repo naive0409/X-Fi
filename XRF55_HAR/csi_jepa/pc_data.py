@@ -68,14 +68,20 @@ class PCSceneCorpus:
     """跨源场景表 + 全局样本索引 + 划分。"""
 
     def __init__(self, rooms10_root=None, sionna_root=None,
-                 env_cache=ROOMS10_ENV_CACHE, snr_tier=20):
+                 env_cache=ROOMS10_ENV_CACHE, snr_tier=20,
+                 include_rooms10=None):
+        """include_rooms10 缺省 = rooms10_root 是否显式给出（防误混源：config 不写
+        rooms10_root 时语料 = 纯 sionna 生成库；写了的 config 显式带 rooms10）。"""
         self.scenes = []            # dict(source, key, dir, csi_path, cir_path, env_path)
-        rooms10_root = rooms10_root or os.path.join(
+        default_r10 = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             '..', '3D_dataset', 'dataset_10rooms')
+        if include_rooms10 is None:
+            include_rooms10 = rooms10_root is not None
+        rooms10_root = rooms10_root or default_r10
         self.env_cache = env_cache
         self.snr_tier = snr_tier
-        if rooms10_root and os.path.isdir(rooms10_root):
+        if include_rooms10 and rooms10_root and os.path.isdir(rooms10_root):
             for k in range(1, 11):
                 rd = os.path.join(rooms10_root, f'room{k}')
                 if not os.path.isdir(os.path.join(rd, 'radio')):

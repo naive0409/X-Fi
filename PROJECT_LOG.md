@@ -1127,11 +1127,65 @@ EMA 目标              target_mode = csi_only（默认，Phase B 验证设计�
 
 ### 12.5 命令手册（训练由人工执行；先 nvidia-smi 挑卡）
 
+### 12.5b 生成库时代首轮实验矩阵（D56/D57 后生效；主语料 = sionna 2500 场景 1.08M 快照）
+
+规模与预算（D57 实测，2026-11-28）：1 epoch = 2002 步@b512 = **12 分钟**（2.8 it/s，
+显存 13.4/32G），100 epochs = 20h 过长。**采纳 epochs=20**（~4h/run）：单 epoch 冒烟
+（PC_sionna_ep1smoke，✅ 已跑）后 val ev 已达 0.996、ztgt_std 0.85——大语料下 SSL 每个
+epoch 的信息量远超 10 房间版，20 epochs ≈ 2000 万样本视图，充足；且四组同 epochs 可比。
+三卡并行 → 预训练 wall time ≈ 4h。速度旋钮（可选）：`data.num_workers` 4→8、
+`data.batch_size` 512→1024（显存余 19G）。⚠️ epochs=20 < save_every_epochs=25 →
+**不产 epoch_XXX.pth 快照，下游一律用 `last.pth`**（= 第 20 epoch 终态，与 mirror 配方
+last-model headline 口径一致）。dataset_10rooms 角色变更（D57）：不再作主预训练语料，
+转为 ①**跨生成家族迁移目标域**（PG5 加强版）②管线快速验证（100 epochs 12 分钟）
+③PG6"传感几何 vs 干净几何"消融素材（lidar 融合 vs usda 真值）。
+
+**① 预训练 ×4（三卡并行，~4h）**：
 ```bash
 cd ~/dev/X-Fi/XRF55_HAR
-# 数据准备（✅ 已完成：全 10 房间 env_pc 缓存）
-conda run -n xfi python build_rooms10_cache.py
-# ---- 首轮小实验（10 房间全量 4800 快照）：{pc, none, onehot} 预训练 ≈ 数小时/run
+CUDA_VISIBLE_DEVICES=<卡A> conda run -n xfi --no-capture-output python pc_csi_pretrain.py \
+    --config configs/pc_jepa_base.yaml --epochs 20 --run-name PC_pc_sionna
+CUDA_VISIBLE_DEVICES=<卡B> conda run -n xfi --no-capture-output python pc_csi_pretrain.py \
+    --config configs/pc_jepa_none.yaml --epochs 20 --run-name PC_none_sionna
+CUDA_VISIBLE_DEVICES=<卡C> conda run -n xfi --no-capture-output python pc_csi_pretrain.py \
+    --config configs/pc_jepa_onehot.yaml --epochs 20 --run-name PC_onehot_sionna
+# 第四组等任意卡空出：
+CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python pc_csi_pretrain.py \
+    --config configs/pc_jepa_shuffled.yaml --epochs 20 --run-name PC_shuffled_sionna
+```
+
+**② 下游定位（PG2/PG3/PG4 判门；等对应预训练完成；`P=` 用 last.pth）。**D59 实测：probe ~5 min/epoch、ft ~10 min/epoch——config 默认 100 epochs 过长（probe 8.3h / ft 17h），**采纳 --epochs 20**（probe ~1.7h / ft ~3.3h；五方法同协议可比，理由同 D57：1.08M 样本下头部收敛快）：
+```bash
+cd ~/dev/X-Fi/XRF55_HAR
+P=./pc_checkpoints/PC_pc_sionna/last.pth
+PN=./pc_checkpoints/PC_none_sionna/last.pth
+CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python pc_csi_downstream_fp.py \
+    --method fp_probe    --pretrained $P --epochs 20 --run-name PC_probe_sionna
+CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python pc_csi_downstream_fp.py \
+    --method fp_finetune --pretrained $P --epochs 20 --run-name PC_ft_sionna
+CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python pc_csi_downstream_fp.py \
+    --method fp_probe --pretrained $P --scene-mode shuffled --epochs 20 --run-name PC_probe_SHUFFLED_sionna
+CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python pc_csi_downstream_fp.py \
+    --method fp_scratch --epochs 20 --run-name PC_scratch_sionna
+# BG2 probe 侧补全（对照 none 组）：
+CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python pc_csi_downstream_fp.py \
+    --method fp_probe --pretrained $PN --epochs 20 --run-name PC_probe_none_sionna
+```
+
+**③ PG5 跨场景（零样本 + 10% 适配；预训练与下游成对换 split）**——重训两组
+（raster/none × loso），下游 `--split loso` + `--test-scenes scene_0 scene_500`、
+适配 = fp_probe 加 `--adapt-fraction 0.1`（held-out 场景轨迹前缀条带，机制同 Phase B）。
+
+**④ 跨生成家族迁移（D57 角色①；等 ① 完成后）**：sionna 预训练 ckpt 在 10 rooms 上
+评估定位（语料切换由 `--rooms10-root ../3D_dataset/dataset_10rooms` 显式给出）：
+```bash
+CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python pc_csi_downstream_fp.py \
+    --method fp_probe --pretrained $P --rooms10-root ../3D_dataset/dataset_10rooms \
+    --config configs/pc_eval_fp_mirror.yaml --epochs 20 --run-name PC_probe_sionna2rooms10
+# 对照 = 10 房间自训（§12.5a）与 none-sionna 同测（隔离"点云先验"与"语料量"两个因子）
+```
+
+### 12.5a 首轮小实验（10 房间对照版，保留）：{pc, none, onehot} 预训练 ≈ 数小时/run
 CUDA_VISIBLE_DEVICES=<卡A> conda run -n xfi --no-capture-output python pc_csi_pretrain.py \
     --config configs/pc_jepa_base.yaml --run-name PC_pc_interp
 CUDA_VISIBLE_DEVICES=<卡B> conda run -n xfi --no-capture-output python pc_csi_pretrain.py \
@@ -1166,4 +1220,16 @@ CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python pc_csi_d
   key；此 bug 曾让 probe(5.97m) 差于 scratch(2.80m)、shuffled 逐位同 probe——修复后
   shuffled≠probe）。另 PCSIJEPA.forward 补 scene_tokens 直通入口（FPCSIJEPA 同模式）。
 - 原文件零改动核实：csi_jepa/model.py、floorplan.py、dloc_*、jepa_*、X_Fi*.py、utils.py、
+- **D56 生成库到位 + 接入（2026-11-28，239 机器产出）**：2500 场景 / 22GB（`sionna_dataset/dataset/`，rt_timing.csv 2500 行：人体场景 529 个 =21%、solve_s 中位 16.9s）。抽样 QC 12 场景产物齐全；csi (480,256)+est(4,480,256) tiers[0,10,20,30]、env_pc (40960→FPS 2048)、sidecar p1(1,8)/p2(3) 均与协议一致；LOS 分布健康（40 场景抽样：全零 LOS 12 / 全 LOS 20 / 中位 99%——场景间遮挡差异大，是条件化的信息源）。**接入修复一处混源 bug**：PCSceneCorpus 的 rooms10 在 config 未写 rooms10_root 时仍被默认包含（2510 场景=rooms10+2500）——加 `include_rooms10` 显式闸门（缺省=是否显式给出 rooms10_root），修复后主线语料 = 纯 sionna 2500 场景（interp 1,080,000/120,000）。生成库主语料预训练+下游冒烟通过（ztgt_std 0.82、scene_std 0.24、val ev 0.30）。4 份 pc_jepa config 与 eval config 已切至 sionna 主语料（rooms10 显式打开才混入）。
   run.py、validate_all.py、XRF55_Dataset.py、build_dloc_cache.py 均未触碰（git diff 确认）。
+- **D58 预训练四组完成（2026-11-29，人工执行 §12.5b①）**：{pc,none,onehot,shuffled} × 20 epochs 全部完成（~4h/组，产物 `pc_checkpoints/PC_*_sionna/last.pth`——如预告无 epoch_XXX 快照）。**PG1 全过**：ztgt_std 终值 pc 1.03 / none 1.49 / onehot 1.03 / shuffled 1.04（>>0.1 无塌缩）、val ev 0.994–0.996、P1 0.46→0.331（ramp 后平台）。**与 Phase B 的一个诚实差异**：shuffled 预训组未复现 D47 的"错配污染"（val ev 0.9958 vs pc 0.9960，P1 也同降至 0.3307）——机理：程序化场景同族（同为 ~10m 盒子配方），错配几何仍是"合理房间"，冲突远小于 DLoc 真楼跨型；且本管线 P1 目标=错配场景自身统计（env→stats 恒可学）。**含义：预训练侧的 shuffled 对照区分度弱化，成色判定主战场在下游评估期错配（--scene-mode shuffled，c）与 onehot 对照（PG3）**；场景_std 观察值 pc 0.127 < onehot 0.287（pc tokens 更平滑，非异常）。下一步 = §12.5b② 下游定位五条。
+- **D59 下游定位第一批结果与判门（2026-11-29，人工执行 §12.5b②，epochs=20；test=120,000 快照）**：
+  | 条目 | mean m | median m | %<1m |
+  |:--|:--|:--|:--|
+  | PC_probe（pc，冻结） | 3.86 | 3.81 | 3.4% |
+  | **PC_ft（pc，全解冻）** | **1.19** | **0.97** | **51.6%** |
+  | PC_probe_SHUFFLED（评估期错配） | 4.29 | 4.18 | 3.1% |
+  | PC_scratch（随机初始化同配方） | 1.79 | 1.52 | 29.4% |
+  | PC_probe_none（冻结） | 4.09 | 4.01 | 3.2% |
+  **判门**：**PG2 过（方向）**——probe pc 3.86 < none 4.09（mean −5.6%），幅度 modest 与预注册一致（CSI 已隐含场景身份，同分布增益本就不该大）。**评估期错配首现正向信号（对比 Phase B D47 的逐位噪声）**：错配使 probe 3.86→4.29（+11%）——定位头确实在消费 pc tokens 的几何内容，不是摆设。**SSL 预训练红利大**：ft(pc) 1.19 vs scratch 1.79 = **误差 −33%**、%<1m 51.6% vs 29.4%（+22pp）——大语料下"从零 vs 预训练"差距显著（Phase A G1 的点云版复现）。probe(3.86) ≪ ft(1.19)：冻结表征的定位信息不可线性直读，需适配——与 Phase B"probe 低估表征质量"一致。**PG3/PG4 待补**（对应下游未跑）：PG3 需 PC_ft_onehot（对照 PC_ft_sionna 1.19）；PG4 需 PC_shuffled_sionna 预训组的下游（shuffled 预训侧区分度已弱化，见 D58，以下游为准）。**下一批命令**：`fp_finetune --pretrained ./pc_checkpoints/PC_onehot_sionna/last.pth --epochs 20 --run-name PC_ft_onehot_sionna`、`fp_probe --pretrained ./pc_checkpoints/PC_onehot_sionna/last.pth --epochs 20 --run-name PC_probe_onehot_sionna`、`fp_finetune --pretrained ./pc_checkpoints/PC_shuffled_sionna/last.pth --epochs 20 --run-name PC_ft_shuffledpre_sionna`。
+- **D59b shuffled-pretrain 下游报错修复（2026-11-29，人工执行遇错，agent 修复+验证）**：`PC_ft_shuffledpre_sionna` 启动即 AssertionError——shuffled 预训 ckpt 内嵌 config 的 `scene_mode: shuffled` 被下游原样透传给 `PCSIJEPA`（其只接受 pc/onehot/none）。修复：`pc_csi_downstream_fp.py` 架构加载处把嵌入值 'shuffled' 归一化为 'pc'（shuffled 只描述训练期数据置换，模型本体是 pc 结构；已用真实 ckpt CPU strict 加载验证）。**同因排查**：预训练脚本侧构建时本就做了同款归一化（scene_mode='pc' if == 'shuffled'），故四组预训练不受影响；onehot ckpt 的嵌入值合法，前两条命令不受影响。人工只需重跑第三条命令。
