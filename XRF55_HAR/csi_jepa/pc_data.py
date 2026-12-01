@@ -18,6 +18,7 @@ CSI 表示统一为 (T, 2, 256) float32 re/im 交错行（estimated_csi 指定 S
   rand    逐场景随机 90/10（文献可比对照）
   loso    留出整个场景（跨场景零样本/适配，价值主场；test_scenes 指定）
 """
+import csv
 import glob
 import json
 import os
@@ -69,9 +70,10 @@ class PCSceneCorpus:
 
     def __init__(self, rooms10_root=None, sionna_root=None,
                  env_cache=ROOMS10_ENV_CACHE, snr_tier=20,
-                 include_rooms10=None):
+                 include_rooms10=None, max_scenes=None):
         """include_rooms10 缺省 = rooms10_root 是否显式给出（防误混源：config 不写
-        rooms10_root 时语料 = 纯 sionna 生成库；写了的 config 显式带 rooms10）。"""
+        rooms10_root 时语料 = 纯 sionna 生成库；写了的 config 显式带 rooms10）。
+        max_scenes：sionna 场景按数值 id 截断前 N 个（小规模验证/分批用）。"""
         self.scenes = []            # dict(source, key, dir, csi_path, cir_path, env_path)
         default_r10 = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -93,9 +95,12 @@ class PCSceneCorpus:
                     'cir_path': os.path.join(rd, 'radio', 'cir.npz'),
                     'env_path': env})
         if sionna_root and os.path.isdir(sionna_root):
-            for sd in sorted(glob.glob(os.path.join(sionna_root, 'scene_*'))):
-                if not os.path.isdir(os.path.join(sd, 'radio')):
-                    continue
+            sds = [sd for sd in glob.glob(os.path.join(sionna_root, 'scene_*'))
+                   if os.path.isdir(os.path.join(sd, 'radio'))]
+            sds.sort(key=lambda p: int(os.path.basename(p).split('_')[1]))  # 数值序
+            if max_scenes:
+                sds = sds[:max_scenes]
+            for sd in sds:
                 key = os.path.basename(sd)
                 self.scenes.append({
                     'source': 'sionna', 'key': key, 'dir': sd,
@@ -140,6 +145,31 @@ class PCSceneCorpus:
                 return f['p1_stats'].astype(np.float32)
         rows, _ = _csi_rows(s['csi_path'], self.snr_tier)
         return _scene_p1p2(rows)
+
+    def scene_p2rich(self, scene_idx):
+        """P2 富目标 (T, 11) float32——逐快照、随 UE 位置变化（判别力的来源：
+        onehot 的 id 只能背每场景均值，背不下逐快照偏差）。
+
+        列（raw 量纲，训练侧逐维标准化）：
+          [0:8]  逐频带 mean|CSI|（ideal_csi 256 子载波按 32 一带，linear 域——场景物理，
+                 与 SNR 噪声无关）
+          [8]    num_paths（该快照有效径数）
+          [9]    first_path_delay_ns
+          [10]   sum_path_gain_db
+        后三列取自 link_summary.csv（cir 不落盘的替代元数据）；全部由 (几何, TX, UE 位置)
+        经射线追踪决定——是"点云→传播规律"的显式监督信号。"""
+        s = self.scenes[scene_idx]
+        with np.load(s['csi_path']) as f:
+            ideal = f['ideal_csi']                               # (T, 256) complex
+        T = ideal.shape[0]
+        n_bands = ideal.shape[1] // 32
+        mag = np.abs(ideal).reshape(T, n_bands, 32).mean(axis=2)  # (T, 8) linear
+        with open(os.path.join(s['dir'], 'radio', 'link_summary.csv')) as f:
+            rs = list(csv.DictReader(f))
+        assert len(rs) == T, f'{s["key"]}: link_summary {len(rs)} != csi {T}'
+        aux = np.array([[float(r['num_paths']), float(r['first_path_delay_ns']),
+                         float(r['sum_path_gain_db'])] for r in rs], dtype=np.float32)
+        return np.concatenate([mag.astype(np.float32), aux], axis=1)  # (T, 11)
 
     def split(self, mode, test_scenes=None, train_frac=0.9, seed=3407):
         """返回 (train_samples, test_samples, note)；样本 = (scene_idx, t_idx)。

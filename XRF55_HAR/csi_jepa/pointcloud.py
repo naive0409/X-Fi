@@ -245,13 +245,16 @@ class P1Head(nn.Module):
 
 
 class P2Head(nn.Module):
-    """物理辅助 P2：池化 pc tokens -> 逐 TX 路径统计回归 (3,)=
-    [mean n_paths, median first_delay_ns, mean sum_gain_db]（绝对量纲差异大 ->
-    目标做标准化后在标准化域回归，训练脚本内施加）。"""
+    """物理辅助 P2：池化 pc tokens -> 逐 TX 路径统计回归。
+    scene 模式（out_dim=3）= 每场景聚合统计 [mean n_paths, median first_delay_ns,
+    mean sum_gain_db]（绝对量纲差异大 -> 目标标准化后在标准化域回归）；
+    rich 模式（out_dim=11）= 逐快照目标 [8 频带功率; n_paths; first_delay_ns;
+    gain_db]（随 UE 位置变化——onehot 的 id 只能背每场景均值，判别力所在；
+    目标取样本真实物理，不随 shuffled 置换）。"""
 
-    def __init__(self, dim=256):
+    def __init__(self, dim=256, out_dim=3):
         super().__init__()
-        self.fc = nn.Linear(dim, 3)
+        self.fc = nn.Linear(dim, out_dim)
 
     def forward(self, scene_tokens):
         return self.fc(scene_tokens.mean(dim=1))

@@ -164,7 +164,8 @@ def main():
     _CORPUS = PCSceneCorpus(rooms10_root=args.rooms10_root or dc.get('rooms10_root'),
                             sionna_root=args.sionna_root or dc.get('sionna_root'),
                             env_cache=dc.get('env_cache'),
-                            snr_tier=dc.get('snr_tier', 20))
+                            snr_tier=dc.get('snr_tier', 20),
+                            max_scenes=dc.get('max_scenes'))
     train_idx, test_idx, split_note = _CORPUS.split(
         dc['split'], test_scenes=dc.get('test_scenes'))
     # SSL 诊断 val：逐场景 train 块尾部 5%（连续块，不打乱轨迹顺序）
@@ -208,7 +209,8 @@ def main():
     predictor = Predictor(dim=mcg['dim'], num_tokens=model.num_tokens, depth=pcfg['depth'],
                           num_heads=pcfg['num_heads'], ffn_dim=pcfg['ffn_dim']).to(device)
     p1_head = P1Head(mcg['dim']).to(device) if scene_mode != 'none' else None
-    p2_head = (P2Head(mcg['dim']).to(device)
+    p2_rich = bool(mcg.get('p2', {}).get('rich', False))
+    p2_head = (P2Head(mcg['dim'], out_dim=11 if p2_rich else 3).to(device)
                if mcg.get('p2', {}).get('weight', 0) > 0 and scene_mode != 'none' else None)
     center_head = (CenterAuxHead(mcg['dim']).to(device)
                    if mcg.get('center_aux', False) and scene_mode == 'pc' else None)
@@ -225,7 +227,7 @@ def main():
             np.stack([_CORPUS.scene_p1(si) for si in range(len(_CORPUS.scenes))]),
             device=device)                                     # (S, 1, 8)
     p2_table = None
-    if p2_head is not None:
+    if p2_head is not None and not p2_rich:
         rows = []
         for s in _CORPUS.scenes:
             with np.load(os.path.join(s['dir'], 'sidecar_pc.npz')) as f:
@@ -235,6 +237,16 @@ def main():
         p2_raw = np.stack(rows).astype(np.float32)             # (S, 3)
         p2_mu, p2_sd = p2_raw.mean(axis=0), p2_raw.std(axis=0) + 1e-6
         p2_table = torch.as_tensor((p2_raw - p2_mu) / p2_sd, device=device)
+    p2_rich_table = None                                       # rich：(S, T, 11) 标准化
+    if p2_head is not None and p2_rich:
+        mats = [_CORPUS.scene_p2rich(si) for si in range(len(_CORPUS.scenes))]
+        Tlen = min(m.shape[0] for m in mats)
+        raw = np.stack([m[:Tlen] for m in mats]).astype(np.float32)   # (S, T, 11)
+        mu, sd = raw.reshape(-1, raw.shape[-1]).mean(0), raw.reshape(
+            -1, raw.shape[-1]).std(0) + 1e-6
+        p2_rich_table = torch.as_tensor((raw - mu) / sd, device=device)  # 逐维标准化
+        print(f'p2 rich: {len(mats)} scenes x {Tlen} snapshots x 11 dims '
+              f'(8 band-powers + n_paths/first_delay/gain, per-dim standardized)')
 
     # ---- pc patch provider（逐场景预分组缓存）
     provider = PatchProvider(n_patches=mcg['n_patches'],
@@ -353,8 +365,15 @@ def main():
                 p1_v = float(p1_loss.item())
             if p2_head is not None and n_scene > 0:
                 pred2 = p2_head(z_hat[:, :n_scene])
-                p2_loss = F.smooth_l1_loss(pred2, p2_table[scen_eff])
-                loss = loss + p2_w * p2_loss
+                if p2_rich:
+                    # rich 目标 = 该样本真实物理（用原始 scen 而非置换后的 scen_eff——
+                    # shuffled 模式下错配几何预测不了真场景的逐快照多径，判别力所在）
+                    tgt2 = p2_rich_table[batch['scenario'].to(device),
+                                         batch['t_idx'].to(device)]      # (B, 11)
+                else:
+                    tgt2 = p2_table[scen_eff]
+                p2_loss = F.smooth_l1_loss(pred2, tgt2)
+                loss = loss + p2_w * min(1.0, (epoch + 1) / max(1, p1_ramp)) * p2_loss
                 p2_v = float(p2_loss.item())
                 p2_n += 1
             if center_head is not None and drop_mask is not None and drop_mask.any():
