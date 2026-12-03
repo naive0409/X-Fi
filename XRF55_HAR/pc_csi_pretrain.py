@@ -94,10 +94,12 @@ _CORPUS = None
 
 
 def forward_context(model, csi, token_mask, sg, drop_mask=None):
-    "[scene; csi] context 前向（pc/onehot/none 分支统一入口）。返回 (B, num_tokens, dim)。"
+    "[scene; csi] context 前向（pc/onehot/none 分支统一入口）。"
+    "返回 (z_ctx (B,num_tokens,dim), scene_tokens_pre (B,K,dim) 块前 patch_net 输出——"
+    "P2 pre_block 干净监督的挂点；none 模式 scene_tokens_pre=None)。"
     patches, center_norm, scen_eff, aux = sg
     if model.scene_mode == 'none':
-        return model(csi, token_mask=token_mask)
+        return model(csi, token_mask=token_mask), None
     drop, inv = aux
     if model.scene_mode == 'pc':
         s = model.patch_net(patches, center_norm)          # (U,K,dim)
@@ -109,7 +111,8 @@ def forward_context(model, csi, token_mask, sg, drop_mask=None):
     if drop_mask is not None:
         scene_tokens = torch.where(drop_mask.unsqueeze(-1), model.mask_token,
                                    scene_tokens)
-    return _forward_with_scene_tokens(model, csi, token_mask, scene_tokens)
+    return _forward_with_scene_tokens(model, csi, token_mask, scene_tokens), \
+        scene_tokens
 
 
 def _forward_with_scene_tokens(model, csi, token_mask, scene_tokens):
@@ -210,6 +213,7 @@ def main():
                           num_heads=pcfg['num_heads'], ffn_dim=pcfg['ffn_dim']).to(device)
     p1_head = P1Head(mcg['dim']).to(device) if scene_mode != 'none' else None
     p2_rich = bool(mcg.get('p2', {}).get('rich', False))
+    p2_pre_block = bool(mcg.get('p2', {}).get('pre_block', False))
     p2_head = (P2Head(mcg['dim'], out_dim=11 if p2_rich else 3).to(device)
                if mcg.get('p2', {}).get('weight', 0) > 0 and scene_mode != 'none' else None)
     center_head = (CenterAuxHead(mcg['dim']).to(device)
@@ -343,7 +347,8 @@ def main():
                                       scene_dropout)
             _, _, scen_eff, aux = sg
             drop_mask = aux[0] if aux is not None else None
-            z_ctx = forward_context(model, csi, grid_mask, sg, drop_mask)
+            z_ctx, scene_tokens_pre = forward_context(model, csi, grid_mask, sg,
+                                                      drop_mask)
             with torch.no_grad():
                 z_tgt = ema(csi) if target_mode == 'csi_only' else \
                     ema.encoder(csi, _patches_full(batch, provider, device),
@@ -364,7 +369,11 @@ def main():
                 loss = loss + lam * p1_loss
                 p1_v = float(p1_loss.item())
             if p2_head is not None and n_scene > 0:
-                pred2 = p2_head(z_hat[:, :n_scene])
+                # pre_block 模式（干净版）：P2 监督挂在 patch_net 输出（块前场景 token，
+                # 结构上不接触 CSI）——D65 第一层的泄露混淆被消除；post_block（默认，
+                # 旧行为）读块后槽位，存在 CSI 泄露（D65 一层）
+                p2_src = scene_tokens_pre if p2_pre_block else z_hat[:, :n_scene]
+                pred2 = p2_head(p2_src)
                 if p2_rich:
                     # rich 目标 = 该样本真实物理（用原始 scen 而非置换后的 scen_eff——
                     # shuffled 模式下错配几何预测不了真场景的逐快照多径，判别力所在）
@@ -508,7 +517,7 @@ def _ssl_val(model, ema, predictor, val_loader, device, provider, target_mode):
         csi = batch['csi'].to(device)
         sg = scene_grouped_inputs(model, batch, provider, device,
                                   np.random.RandomState(0), 0.0)
-        z_ctx = forward_context(model, csi, None, sg)
+        z_ctx, _ = forward_context(model, csi, None, sg)
         if target_mode == 'csi_only':
             z_tgt = ema(csi)
             loss = F.smooth_l1_loss(predictor(z_ctx)[:, n_scene:], z_tgt,

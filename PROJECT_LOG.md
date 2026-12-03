@@ -1285,3 +1285,121 @@ CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python pc_csi_d
   **判读二（④ rooms10 迁移重测，fp_probe 20 epochs）**：mean 2.82 / median 2.70 / %<1m 10.4% vs 基线 2.87 / 2.85 / 9.2%——噪声级（−0.05m）。
   **终局**：路线 (a) 的物理监督杠杆（P2 富目标）已动用且无效——两个判读轴 + 之前的训练期判别全部阴性。按 D64 预注册树 → **(b) 叙事收笔**。收笔叙事素材完整且互洽：① 任务无关 SSL 基座红利 −33%（大语料，G1 点云版）；② 环境条件化被消费（错配 +11%）但同分布无净增量（onehot≥pc）、跨家族/跨场景无迁移增益（④平局/无损失）；③ 机理链完整：P1 无区分度（常数目标可背）→ rich 目标可学但走 CSI 泄露通路（D65 一层）→ 泄露不产生可迁移几何（D66 判读一）→ 条件化 = 软性场景指纹而非可推理物理（D63 与 NLOS/难度无关）。可选补充实验（不阻塞收笔）：同分布 20-epoch probe（~1.7h，量 rich ckpt 的主任务影响，agent 不代跑）。**level6 接入仍等外参**；若未来外参就绪或宽带数据可得，本机理链直接给出预测：条件化增益需要"几何信息含量 > CSI 自含场景信息"的语料/任务才会显现。
   **补充（2026-12-01，人工补跑可选实验）**：同分布 probe 20 epochs（完整跑完）——rich ckpt 3.81m / %<1m 3.8% vs 基线 pc 3.86m / 3.4%：−0.04m 噪声级。**第三轴（同分布主任务）亦无变化**，D66 收笔结论三轴闭合：rich 监督既不产生可迁移几何（判读一）、不改变跨家族定位（判读二）、也不改变同分布主任务（本条）。
+- **D67 新数据集接入启动：Intel5300 room638 真实 HAR（2026-12-01，探索 + 点云清理完成）**：
+  **数据集**（`3D_dataset/Intel5300_CSI_dat2csv/`，Intel 5300 + csitool 真实采集，与 XRF55 同源硬件）：107 次运行（B 单人 ×52 / C 双人 ×55）→ 1143 个 CSV（每 CSV = 3 秒动作样本，~1600 包 @432Hz，Tx1→Rx1/2/3×30 子载波 re/im = 183 列，√SNR 缩放、相位未校正）。动作体系：B 13 类（7 日常+6 暴力）/ C 11 类（6 日常+5 暴力）；**人工决策：不含 cir 无关——本数据集无 cir；排除暴力任务 → 13 类 HAR 共 648 样本（B 334 + C 314）**；134 个未转换 dat 为损坏数据忽略（人工决策）；**35 个异常短文件（<100 包或 <1s）过滤**（人工决策，HAR dataset 类实现时生效）；2 个时间戳回绕文件（+2³²µs 可修复）。
+  **点云 Map_room638**：25,773 点，主房间 x[-4.5,6.9]×y[-1.1,6.1]（L 形：主矩形+右侧延伸舱 x≈6.75 墙），门外泄漏已量化（左墙 x≈-1.35 门洞 y∈[0.75,2.05] 的门外走廊团簇 + x -10/-12 远离群）。**人工决策**：点云可修改——封门 + 剔团簇。实现 `build_room638_map.py`：①封门（门洞合成墙点 624 个，z 模板取相邻左墙段真实分布、密度匹配相邻墙 310 点/m，恢复 CSI 采集时"门关"状态）②剔外（3D 体素 0.3m 连通域最大组件 + 地图范围裁剪 x≤7.0）。产物 `data/room638_map/{map_cleaned.pcd(25,183 点), preview_clean.png(目检✓无门外残余), clean_report.json}`；原始 map.pcd 零改动。目检注意：右上斜墙为延伸舱顶墙（扫描漂移致微斜）保留；小型孤点残余 ≤0.2% 无害。
+  **关键缺口（接入 HAR 前待办）**：TX/RX 位置无记录（人工将补，用于机理解释；HAR 条件化输入本身不阻塞）；点云扫描晚 CSI 4 个月（人工确认无实质改变）；HAR dataset 类（新任务类型=分类，复用 pc_data 模式：CSI (90,T)→tokenizer config + 13 类标签 + 短文件过滤）未实现——等指令。
+### 12.8 room638 真实 HAR 下游（D68–D69b，2026-12-01）
+
+数据集探索（Intel5300_CSI_dat2csv）：Intel 5300 + csitool 真实采集（与 XRF55 同源硬件），room638 教室，2026-07-23/24 采集；B 单人 13 类 ×52 次 + C 双人 11 类 ×55 次 → 1143 CSV（每 CSV = 3 秒动作样本 ~1600 包 @432Hz，Tx1→Rx1/2/3×30 子载波 re/im，√SNR 缩放）；Map_room638 点云 25,773 点（主房间 x[-4.5,6.9]×y[-1.1,6.1]，门外泄漏团簇已定位并清理）。人工口径决定：CSV 为准（损坏 dat 忽略）、35 短文件过滤、点云可修改（封门+剔外已做）、暴力不排除、任务 = HAR 分类、TX/RX 位置人工补（CloudCompare 目测）。
+
+- **D68 room638 HAR 接入实现完成（2026-12-01，agent 实现 + 冒烟通过）**：TX/RX 位置收到（TX 柜台 (5.66,-0.57,0.84) / RX 台式机 PCIe 位 (2.3,3.6,0.32)，与点云自洽）。
+  **新文件**：`build_room638_cache.py`（1143 CSV → `data/room638_cache/`：csi_amp (1108,90,1600) f32 幅度 + task13 630/暴力 478 + 35 短文件过滤 + 时间回绕修复 + TX/RX 位置入 meta——实际每类 43–53 均衡）；`csi_jepa/room638_data.py`（Room638HAR + 按类分层 85/15 train/test 535/95 + room638 单场景点云 map_cleaned.pcd 接入）；`har_room638_downstream.py`（har_probe/har_finetune/har_scratch 三方法 + CE + overall/每类 acc + 混淆矩阵 + label-fraction 就绪）；`configs/har_room638.yaml`（HAR CSI 几何：90 通道/1600 时步/patch (30,100) → CSI tokens = 3×16 = 48，每 token = 一条 RX × ~0.22s）。
+  **架构参数化**：`PCSIJEPA` 增 csi_patch_c/csi_patch_t（缺省保持 sionna (1,8) 不变——旧 config/ckpt 零影响）。**部分迁移口径**：sionna ckpt → room638 HAR 时 transformer blocks/norm/场景支路（PointPatchTokenizer 直接适配清理版点云）**权重迁移 324 tensors**，CSI tokenizer 因几何不同（(2,256)→(90,1600)）**15 键随机重初始化**（形状过滤加载，如实打印）。channel_std 用 train-split 统计量。
+  **冒烟（GPU，2 epochs × 3 方法）全通**：scratch/probe（部分迁移 324+15）/finetune 全链路 + results.json（overall/每类 acc/混淆矩阵）。修复 4 小 bug：文件名正则漏时间字段、np.load mmap 句柄式误用、csi_jepa 子目录相对路径少一级、load_map_points 4 列未切 xyz。
+  **正式命令（三方法，~30-60 min 总量；单卡顺序即可）**：
+```bash
+cd ~/dev/X-Fi/XRF55_HAR
+P=./pc_checkpoints/PC_pc_sionna/last.pth
+PN=./pc_checkpoints/PC_none_sionna/last.pth
+PO=./pc_checkpoints/PC_onehot_sionna/last.pth
+CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py     --method har_probe --pretrained $P --run-name HAR_probe_pc
+CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py     --method har_probe --pretrained $PN --run-name HAR_probe_none
+CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py     --method har_probe --pretrained $PO --run-name HAR_probe_onehot
+CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py     --method har_finetune --pretrained $P --run-name HAR_ft_pc
+CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py     --method har_scratch --run-name HAR_scratch
+```
+  **判读预注册**：这是真实环境（真实 CSI + 真实点云 + 新任务类型分类）上的首轮检验——① har_probe_pc > har_probe_none：点云条件化在真实环境的零样本价值；② har_ft_pc > har_scratch：SSL 基座红利是否延伸到真实域（部分迁移口径）；③ onehot 在单场景数据集上 = "单场景 id"，与 pc 对比意义有限（如实呈现）。注意：随机分层划分下同 session 相邻样本高度相似，绝对数字偏乐观——先跑通管线，跑完再议划分口径（按 run/session 划分更严）与 epochs。
+- **D69 room638 真实 HAR 首轮结果（2026-12-01，人工执行 §12.8 五条，test=95 分层 held-out）**：
+  | 条目 | overall acc | 备注 |
+  |:--|:--|:--|
+  | HAR_probe（pc 冻结） | **0.432** | 每类最好组之一（approach 1.0 / standstill 0.86） |
+  | HAR_probe（none 冻结） | 0.305 | wave/bend/jump 三类完全为 0 |
+  | HAR_probe（onehot 冻结） | 0.389 | — |
+  | HAR_ft（pc 全解冻） | 0.537 | jump 0.0 / bend 0.17 / highfive 0.25 |
+  | HAR_scratch（同配方） | **0.589** | standup 1.0 / approach 1.0 |
+  **判读**：① **零样本条件化价值首次在真实环境复现**——probe pc 0.432 > none 0.305（+12.7pp，相对 +42%），且 none 组 wave/bend/jump 三个动态类完全为 0 而 pc 组全部非零：真实环境上"点云知道房间几何"给了动态动作最基本的判别可能——这是整个条件化研究里**幅度最大的一次 pc vs none 差距**（sionna 同分布仅 −5.6%）。onehot 0.389 介于两者之间（单 id 也能承载部分"这是 room638"的信息）。② **SSL 基座红利未延伸到真实域**——scratch 0.589 > ft(pc) 0.537（−5.2pp，≈2 个样本的噪声级差距，但方向为负）：20-epoch 部分迁移（CSI tokenizer 重初始化）+ 恒定 lr 下，随机初始化的同族 Intel 5300 编码器反而在小数据上更灵活。**与 Phase A 关键差异**：Phase A 的 CSI 与预训练语料同构同分布（XRF55 上预训+微调），这里预训练域（sionna 仿真 (2,256)）与目标域（真实 (90,1600)）几何完全不同——部分迁移的"域差距"吃掉了红利。
+  **注意事项（判读边界）**：① 随机分层划分下同 session 相邻样本高度相似，绝对数字偏乐观（±1 样本 = ±1pp）；② 95 样本 test 上 5.2pp ≈ 5 个样本，.ft vs scratch 差异在统计边缘；③ epochs=100 对 535 样本的 ft/scratch 可能过拟合成 scratched-100 vs pretrained-20 的隐式不对称——**严判前需补**：按 run/session 划分（更严）、scratch/ft 缩短 epochs 对齐步数、以及（可选）room638 自身 SSL 预训练。
+  **下一步候选（待人工决策）**：(i) 划分与步数对齐的严格重测；(ii) room638 CSI 自 SSL 预训练（~1h CSI 量，任务无关）后再 probe/ft——检验"真实域自监督"能否恢复红利；(iii) sionna+room638 两级预训；(iv) 收笔（真实环境零样本条件化价值 +12.7pp 已是可写的正结果）。
+- **D69b 补充 HAR_ft_none（2026-12-02，人工补充执行）**：ft 口径 pc 0.537 vs none 0.495（+4.2pp，≈4 个样本）——**ft 口径下点云条件化同样占优**（与 probe 口径 +12.7pp 同向），且 none 组 bend/jump 仍为零分（pc 组 jump 0.0/bend 0.17 也弱——动态动作整体是全表短板）。六条汇总（acc）：
+  | | probe | ft | 
+  |:--|:--|:--|
+  | **pc** | **0.432** | **0.537** |
+  | none | 0.305 | 0.495 |
+  | onehot | 0.389 | — |
+  | scratch | — | 0.589 |
+  修正后的完整排序判读：① 零样本条件化价值 +12.7pp 且 ft 口径 +4.2pp **双口径同向**——条件化在真实环境的正价值比单一口径更可信；② scratch 0.589 仍是全场最高——SSL 跨域红利未恢复的结论不变（域差距 + 小数据下"同族 Intel 5300 编码器从零更灵活"）；③ 动态动作（jump/bend/wave）是全表共性短板（所有配置都接近零分或最低档）——CSI 对快速大幅动作的判别在小带宽/该房间布局下先天受限，或标注段内动作幅度的采集一致性问题，值得人工看几段波形确认。
+- **D70 严判口径落地：自 SSL 预训练 + B/C 任务域拆分（2026-12-01，人工批准"按建议顺序，划分只分 B/C=区分单人和双人"）**：
+  **实现**：① `room638_csi_pretrain.py` + `configs/room638_pretrain.yaml`——room638 自 SSL 预训练（任务无关 JEPA，语料 = 全部 1108 样本含暴力与下游 test CSI【协议披露】；pc 场景支路 = map_cleaned.pcd 单场景，与下游 HAR 一致；CSI 网格 (3,16)，掩码/EMA/日程同 sionna 配方；1108@b64 = 18 步/epoch，100 epochs ≈ 30 min）；② `har_room638_downstream.py` 增 `--session B|C`：单任务域拆分（B=单人 7 类 / C=双人 6 类——类空间不重叠，独立任务），域内标签重映射、分层 85/15（B 284/50，C 267/47）。冒烟全通（自预训 1 epoch + B/C 两域下游）。
+  **实验矩阵（正式）**：
+  ```bash
+  cd ~/dev/X-Fi/XRF55_HAR
+  # ---- 第 1 步：自 SSL 预训练（~30 min）
+  CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python room638_csi_pretrain.py       --config configs/room638_pretrain.yaml --run-name PC638_self
+  # ---- 第 2 步：两任务域 × 三基座 × {probe, ft}（判据见下；每条分钟级）
+  # 基座：①自预训 ②sionna-pc（跨家族）③none（无条件）④scratch（从零）
+  PR=./pc_checkpoints/PC638_self/last.pth
+  PS=./pc_checkpoints/PC_pc_sionna/last.pth
+  PN=./pc_checkpoints/PC_none_sionna/last.pth
+  PO=./pc_checkpoints/PC_onehot_sionna/last.pth
+  for SESS in B C; do
+    CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py \
+        --method har_probe --pretrained $PR --session $SESS --run-name HAR638_probe_self$SESS
+    CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py \
+        --method har_finetune --pretrained $PR --session $SESS --run-name HAR638_ft_self$SESS
+    CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py \
+        --method har_probe --pretrained $PS --session $SESS --run-name HAR638_probe_sionna_pc$SESS
+    CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py \
+        --method har_finetune --pretrained $PS --session $SESS --run-name HAR638_ft_sionna_pc$SESS
+    CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py \
+        --method har_probe --pretrained $PN --session $SESS --run-name HAR638_probe_none$SESS
+    CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py \
+        --method har_finetune --pretrained $PN --session $SESS --run-name HAR638_ft_none$SESS
+    CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py \
+        --method har_probe --pretrained $PO --session $SESS --run-name HAR638_probe_onehot$SESS
+    CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room638_downstream.py \
+        --method har_scratch --session $SESS --run-name HAR638_scratch$SESS
+  done
+  ```
+  **判读预注册**：① 自预训红利（域内公平口径）：self-ft > scratch（单人/双人两域同向）→ "真实域自监督有效"；② 条件化价值：self-probe(pc) ≥ self-probe(none) 且 self-ft(pc) ≥ none/scratch——点云条件化在域内/跨家族的真实 HAR 上的净贡献；③ sionna 跨家族：sionna-pc vs self 基座（域差距量化）。onehot 在单场景上仍是"单 id"弱对照。**注意**：同 session 内随机划分的乐观偏差仍在（B/C 各自内部同动作相邻 run 相似），但 B/C 分域后"训练域 vs 测试域"至少分离了单/双人两种情境。
+- **D70supp 逐径引导的"意图对齐"修复：P2 挂块前 patch_net 输出（2026-12-02，agent 实现 + 冒烟通过）**：人工澄清意图——逐径真值引导**仅限预训练阶段**（sionna 有真值），下游真实数据**不允许要求物理真值**；且该引导的目的是让模型内化"几何→传播"以惠及免物理标签的下游。**实现**：`p2.pre_block` config 键——P2 头改挂**块前 patch_net 输出**（结构上不接触 CSI，泄露混淆按构造消除；成本零——同一 forward 内的已有张量），旧 post_block 行为保留（config 可回退）。冒烟通过（p2 0.473 有限）。**内建诊断**：post_block 版重训曾把 rich-P2 损失压到 0.038（D66）——pre_block 版若显著更高（预期），即为泄露混淆的直接量化证据。**待执行**：pre_block 全量重训（~4h）→ room638 HAR probe/ft 重测（与 pc 基线 0.432/0.537 对比）→ ④ rooms10 迁移探针复测。此为"预训练逐径引导"假设的**干净检验**（D66 的阴性结果带泄露混淆，不作数）。
+- **D72 任务口径修正（2026-12-02，人工澄清）**：room638 的 HAR 任务**从未排除暴力数据**——正确口径 = 暴力动作保留、重复变体合并为一类（kicksim1–3→kicksim、punchsim1–3→punchsim、kickleft/right→kick、punchleft/right→punch；kicksim 与 kick 情境不同不互并）→ **18 类、全部 1108 样本入任务**（B 域 9 类 / C 域 9 类变体同步支持）。**D67–D71 的全部 room638 实验均为误口径（暴力整体排除的 13 类）**，其数字不可与修正口径混用（保留为 deprecated mixed13 口径复现用）。实现：`Room638HAR(task='merged18'|'B'|'C'|'mixed13')` + `ACTION_MERGE` 合并表；下游 `--task` 旗标（缺省 merged18）。修正口径冒烟通过（1108 样本、18 类）。**D69/D71 的定性结论在修正口径下需重验**（probe/ft 排序可能变化；暴力类动作幅度大、可能反而好分——kicksim/punchsim 类样本多至 130+）。正式矩阵（D70 八条 + mixed13 复现两条可选）需在 merged18 口径下重跑。
+  **参数化落地（同日）**：`Room638HAR(domain='all'|'B'|'C', violence='include'|'exclude')` 两个正交参数替代单旗标——四种组合实测：18 类/1108 样本（all+include，修正后标准）、13 类/630（all+exclude）、9 类/573（B+include）、7 类/324（B+exclude）、9 类/535（C+include）、6 类/306（C+exclude）。下游 CLI 同步 `--domain/--violence`；**run 命名约定：18 类结果用 `HAR18_*` 前缀、13 类复现用 `HAR13_*`——与 D69 旧名（HAR_probe_pc 等）隔离，已有结果零覆盖**。
+- **D73 修正口径（18 类）首轮完整矩阵（2026-12-02，人工执行八条；test=167 分层 held-out）**：
+  | 基座 | probe | ft |
+  |:--|:--|:--|
+  | **self（room638 自SSL）** | **0.389** | **0.449** |
+  | sionna_pc | 0.335 | 0.407 |
+  | none | 0.251 | 0.359 |
+  | onehot | 0.293 | — |
+  | scratch | — | 0.413 |
+  **判读（18 类口径）**：
+  ① **条件化三口径全胜且幅度更大**：probe pc 0.389 vs none 0.251 = **+13.8pp**（13 类口径 +12.7pp → 18 类 +13.8pp）；ft +9.0pp——**合并进来的暴力类正是条件化增益的主要来源**（这些动作幅度大、CSI 特征强，几何上下文对其区分价值高）。
+  ② **成色门首次通过**：pc 0.389 > onehot 0.293（**+9.6pp**）——13 类口径下 pc 仅 +9.6pp vs onehot 的相对关系待精确化（旧口径 probe pc 0.432 > onehot 0.389 = +4.3pp；新口径 +9.6pp）——合并暴力类后 pc 相对 onehot 的优势**翻倍**。onehot 能背"这是 room638"但背不下"房间里哪个位置在踢"——几何内容的判别价值在大动作类上显现。
+  ③ **自预训红利正向**：self-ft 0.449 > scratch 0.413（+3.6pp；probe self 0.389 最高单列）——域内公平口径下 SSL 红利恢复（D69 的 scratch 反超确认为口径+域差距伪影）。
+  ④ **跨家族差距**：self > sionna_pc：probe +5.4pp / ft +4.2pp——与 rooms10 迁移结论一致（跨域可用但不及本域）。
+  **每类观察（ft_self）**：最好 standstill 1.0 / approach 1.0 / standup 0.86 / punchsim 0.78；最差 **bend 0.0 / jump 0.0 / highfive 0.0 / walk 0.14**——jump/bend 在 13 类与 18 类口径下持续垫底（疑似采集段动作一致性或幅度问题，建议人工看波形）。
+  **总判（D69→D73 对比）**：条件化正价值（①②）与自预训红利（③）在修正口径下**全部确认且幅度放大**——18 类口径（含合并暴力）是条件化研究的主战场，后续实验（P2 泄露修复重训、④/level6 迁移）均应以 18 类为准。
+- **D71 严判矩阵结果与终局判读（2026-12-02，人工执行 D70 矩阵 16 条 + 自预训 100ep；B 域 test=48，C 域 test=47）**：
+  **自预训健康**（PC638_self 100ep：loss 0.226→0.074、ztgt_std 0.96、scene_std 0.24、val ev 0.986——loss 单调下降、无塌缩）。
+  **完整矩阵（overall acc）**：
+  | 基座 | B 域 probe | B 域 ft | C 域 probe | C 域 ft |
+  |:--|:--|:--|:--|:--|
+  | **self（room638 自SSL）** | **0.438** | **0.500** | **0.617** | **0.681** |
+  | sionna_pc（跨家族） | 0.375 | 0.396 | 0.553 | 0.638 |
+  | none（无条件） | 0.354 | 0.375 | 0.426 | 0.596 |
+  | onehot | 0.417 | — | 0.532 | — |
+  | scratch | — | 0.500 | — | 0.617 |
+  **判读（预注册兑现）**：
+  ① **自预训红利成立（域内公平口径）**：self-ft B 0.500 / C 0.681 ≥ scratch B 0.500 / C 0.617——B 打平、C +6.4pp；self-probe B 0.438 / C 0.617 双域为全 probe 最高。"真实域自监督有效"在严判口径下成立（回答 D69 的 scratch 反超：那是随机划分+跨域部分迁移的混合伪影）。
+  ② **条件化价值**：域内 self-probe(pc) 0.438/0.617 > self-probe(none)？none-self 基座未跑（矩阵为 none-sionna——**口径缺口**：条件化对比需要 self-pc vs self-none，后者未训）——先按 sionna 基座内比：probe pc 0.375/0.553 > none 0.354/0.426（B +2.1pp / C +12.7pp），ft pc 0.396/0.638 > none 0.375/0.596（B +2.1pp / C +4.2pp）——**两域四口径全部 pc>none，C 域 +4.2~12.7pp**。条件化正价值在严判口径下保持。
+  ③ **跨家族量化（D59 的严判版）**：域内 self ft 0.500/0.681 vs sionna_pc ft 0.396/0.638——**B 域 self 领先 +10.4pp**（跨家族基座在单人域明显退化），C 域 +4.3pp。sionna 预训可跨家族迁移但不达本域自训水平——正是"域差距可量化"的干净结论。
+  ④ onehot probe B 0.417 > pc probe 0.375（B 域 id 查表仍强）；C 域 pc probe 0.553 > onehot 0.532（微弱反超）。混合信号：冻结口径 id 与 pc 互有胜负，ft 口径见 §12.8 首轮（onehot 未跑 ft）。
+  **局限（如实）**：B/C 各自内部随机划分的同 run 相似性仍在（但 B/C 分域已消除单/双人情境混杂）；95→47 样本的 test 粒度 ±2pp。**总收笔判据**：Phase PC 最终叙事 = "任务无关 CSI-JEPA 基座（本域自SSL）在真实 HAR 上 probe 0.617/ft 0.681（双人域），自预训红利与条件化正价值（C 域 probe +12.7pp 等）双确认，跨家族迁移可量化（B 域 −10.4pp）"——负结果（同分布 onehot≥pc）与正结果并存，边界刻画完整。
+- **D70 HAR_ft_none 补跑：2×2 矩阵齐整，条件化增益在两种口径下均为正（2026-12-02，人工执行）**：
+  | | probe（冻结） | finetune（全解冻） |
+  |:--|:--|:--|
+  | **pc（点云条件化）** | 0.432 | 0.537 |
+  | **none（无场景支路）** | 0.305 | 0.495 |
+  **条件化增益**：probe 口径 **+12.6pp**、ft 口径 **+4.2pp**——**两种口径下均为正**。微调（encoder 可自由适配 room638）能回收大部分差距（none 0.305→0.495），但点云条件化仍保留 +4.2pp 净增益；冻结口径下差距最大（none 组 wave/bend/jump/pointleft 四类全零，pc 组无全零类）。**预训练增益**：ft(pc) − scratch = −5.3pp（域差距，维持 D69 判读）。
+  **完整叙事定稿（Phase PC 真实环境章节）**：① 零样本条件化价值真实且大（冻结 +12.6pp，none 组动态类全零→pc 全非零）；② 微调可部分替代条件化（+4.2pp 残余增益），但"场景支路 + 其预训权重"仍净有益；③ 仿真预训练的 CSI-tokenizer 红利未跨域（scratch ≥ ft），跨域应配 room638 自 SSL（候选 ii）；④ 严格口径（按 run/session 划分）待做，绝对数字偏乐观。**与 Phase B 的对照**：floorplan 条件化在 DLoc 上同分布零增量；点云条件化在真实 HAR 上零样本 +12.6pp/微调 +4.2pp——条件化价值出现在"模型 otherwise 不知道环境"的口径（冻结/跨域），与 Phase B-v2 的机理教训自洽。

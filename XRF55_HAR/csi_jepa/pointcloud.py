@@ -167,12 +167,17 @@ class PCSIJEPA(nn.Module):
 
     def __init__(self, dim=256, depth=8, num_heads=4, ffn_dim=1024, dropout=0.0,
                  scene_mode='pc', n_scenarios=8, n_patches=64, csi_channels=2,
-                 csi_time_steps=256, geo_dropout=0.0):
+                 csi_time_steps=256, csi_patch_c=None, csi_patch_t=32,
+                 geo_dropout=0.0):
+        """csi_patch_c/patch_t：CSI token 化 patch（缺省 = 全通道 × 32 → sionna
+        grid (1,8)；room638 HAR：channels=90/time=1600/patch(30,100) → grid
+        (3,16)=48 token，每 token = 一条 RX × 100 包（~0.22s））。"""
         super().__init__()
         assert scene_mode in ('pc', 'onehot', 'none')
         self.scene_mode = scene_mode
+        patch_c = csi_patch_c if csi_patch_c is not None else csi_channels
         self.tokenizer = CSITokenizer(csi_channels, csi_time_steps,
-                                      patch_c=csi_channels, patch_t=32, dim=dim,
+                                      patch_c=patch_c, patch_t=csi_patch_t, dim=dim,
                                       input_norm='channel_std')
         if scene_mode == 'pc':
             self.patch_net = PointPatchTokenizer(dim, geo_dropout)
@@ -192,8 +197,8 @@ class PCSIJEPA(nn.Module):
         nn.init.trunc_normal_(self.mask_token, std=0.02)
         self.n_patches = n_patches
         self.n_scene_tokens = 0 if scene_mode == 'none' else n_patches
-        self.csi_grid = (1, 8)
-        self.num_tokens = self.n_scene_tokens + 8
+        self.csi_grid = (csi_channels // patch_c, csi_time_steps // csi_patch_t)
+        self.num_tokens = self.n_scene_tokens + self.csi_grid[0] * self.csi_grid[1]
         self._csi_view = _CSIOnlyView(self.tokenizer, self.norm_in, self.blocks,
                                       self.norm_out)
         self._full_view = (_FullView(self.tokenizer, self.scene, self.patch_net,

@@ -1,0 +1,42 @@
+seed: 3407
+data:
+  cache_dir: ../data/room638_cache
+  batch_size: 64
+  num_workers: 4
+model:
+  dim: 256
+  depth: 8
+  num_heads: 4
+  ffn_dim: 1024
+  dropout: 0.0
+  n_patches: 64
+  patch_size: 32
+  geo_dropout: 0.0
+  predictor:
+    depth: 4
+    num_heads: 4
+    ffn_dim: 512
+    dropout: 0.0
+har_csi:                       # room638 CSI 几何（Intel 5300：3 RX × 30 SC 幅度）
+  channels: 90
+  time_steps: 1600
+  patch_c: 30                  # 一条 RX × 30 SC/patch 行 → grid_c=3
+  patch_t: 100                 # 100 包（~0.22s）→ grid_t=16
+optim:
+  lr: 0.001
+  weight_decay: 0.05
+  warmup_epochs: 5
+  epochs: 100
+ema:
+  base_momentum: 0.996
+mask:
+  token_mask_rate: 0.5
+  rect_t: 2
+  link_dropout_prob: 0.3
+  scene_token_dropout: 0.0
+log:
+  save_dir: ./pc_checkpoints
+  save_every_epochs: 50
+_variant: "room638 self-SSL pretraining (task-agnostic JEPA, all 1108 samples incl.\
+  violence; protocol disclosure: downstream test CSI participates unlabeled).\
+  pc scene branch = cleaned room638 map (map_cleaned.pcd); CSI grid (3,16)."

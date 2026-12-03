@@ -174,6 +174,7 @@ XRF55_HAR/dloc_checkpoints
 XRF55_HAR/dloc_eval_results
 XRF55_HAR/pc_checkpoints
 XRF55_HAR/pc_eval_results
+XRF55_HAR/har_eval_results
 
 # Dataset
 floorplan_dataset

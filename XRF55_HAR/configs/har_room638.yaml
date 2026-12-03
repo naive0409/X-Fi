@@ -1,0 +1,32 @@
+seed: 3407
+data:
+  cache_dir: ../data/room638_cache
+  train_frac: 0.85             # 按类分层 train/test（mirror 口径：无 val，last-model）
+  batch_size: 64
+  num_workers: 4
+model:                         # encoder 架构；sionna ckpt 部分迁移（blocks/场景支路）
+  dim: 256
+  depth: 8
+  num_heads: 4
+  ffn_dim: 1024
+  dropout: 0.0
+  scene_mode: pc               # pc（主）| none
+  n_patches: 64
+  patch_size: 32
+  geo_dropout: 0.0
+har_csi:                       # room638 CSI 几何（Intel 5300：3 RX × 30 SC 幅度）
+  channels: 90
+  time_steps: 1600             # 3.2s @500Hz 标称网格（线性插值重采样）
+  patch_c: 30                  # 一条 RX 的 30 子载波/patch 行 → grid_c=3
+  patch_t: 100                 # 100 包（~0.22s）→ grid_t=16；CSI tokens = 3×16=48
+probe:                         # 冻结 encoder + 分类头（mean-pool→LN→Linear13）
+  lr: 0.001
+  weight_decay: 0.01
+  epochs: 100
+finetune:                      # mirror 配方（恒定 lr / wd 0.01 / last-model）
+  head_lr: 0.0001
+  backbone_lr: 0.0001
+  weight_decay: 0.01
+  epochs: 100
+log:
+  save_dir: ./har_eval_results

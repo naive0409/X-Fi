@@ -186,3 +186,18 @@ PROJECT_LOG §12.4（预注册）。
 - `pc_csi_downstream_fp.py`：shuffled-pretrain ckpt 的内嵌 `scene_mode: shuffled` 加载时归一化为 `pc`（D59b——shuffled 只是训练期数据置换，模型本体是 pc 结构）。
 - `rt_runner.py`：cir 不落盘（用户决策），per-snapshot 信道元数据在 link_summary.csv；`--bandwidth` 改为 preset 查表（不再改写 cfg.delta_f_hz 污染另一口径）。
 - 决策菜单终局与判门记分牌见 PROJECT_LOG §12.7（D64）：PG1✓ PG2✓(modest) PG3✗ PG4✗ ④无迁移损失；(c) 宽带出局（人工决策），主线候选 = P2 富物理监督（调研支持）→ 迁移重测 / level6（等外参）。
+
+### 13c. room638 真实 HAR 接入 + P2 富监督干净版（D65–D73，2026-11-30/12-02）
+
+| 文件 | 职责 |
+|:--|:--|
+| `build_room638_cache.py` | Intel5300 room638 1143 CSV → `data/room638_cache/`（(N,90,1600) 幅度 + 13 类标签 + 35 短文件过滤 + 32 位时间回绕修复 + 线性插值重采样 @500Hz + TX/RX 位置入 meta） |
+| `build_room638_map.py` | Map_room638 点云清理：封门（左墙 x≈-1.35 门洞 y∈[0.75,2.05] 合成墙点 624 个，恢复 CSI 采集时"门关"状态）+ 3D 体素连通域剔门外团簇 + 范围裁剪 → `data/room638_map/map_cleaned.pcd`；原始 pcd 零改动 |
+| `room638_csi_pretrain.py` + `configs/room638_pretrain.yaml` | room638 自 SSL 预训练（任务无关 JEPA，全 1108 样本含暴力；协议披露 test CSI 无标签参与；pc 场景支路 = map_cleaned.pcd） |
+| `csi_jepa/room638_data.py` | Room638HAR 数据集：`domain`('all'|'B'|'C') × `violence`('include'|'exclude') 正交参数（include=变体合并 18/9/9 类——人工修正口径 D72；exclude=13/7/6——首轮误口径，复现用）+ ACTION_MERGE 合并表 + 按类分层 85/15 |
+| `har_room638_downstream.py` | 真实 HAR 下游（har_probe/har_finetune/har_scratch；CE；overall/每类 acc + 混淆矩阵；`--domain/--violence` 可配置） |
+| `csi_jepa/pointcloud.py` + `pc_csi_pretrain.py`（增补） | P2Head(out_dim) 两档；P2 rich 逐快照 11 维目标（`pc_data.scene_p2rich`，sionna 专用——room638 无径级真值）；`p2.pre_block` 干净监督挂点（patch_net 输出，结构上不接触 CSI——消除 D65 第一层的泄露混淆）；`max_scenes` 子集闸门 |
+| `p2_transfer_probe.py` | 跨场景迁移探针（冻结 ckpt 场景特征 → 多径统计线性头，偶 id 拟合/奇 id 测试；地板 = 全局均值）——判别力的正确口径（训练期物理头存在联合注意力泄露混淆，D65 一层） |
+| `configs/pc_jepa_pcrich{,_preblock}.yaml` | pc+rich 全量重训两版（post_block 泄露混淆版 D66 / pre_block 干净版 D70supp——后者待重训） |
+
+**结果记分（D65–D73，详见 PROJECT_LOG）**：P2 三层判别验证（训练期 onehot 反超=泄露混淆；方差分解语料可行 63.6–95%；迁移探针 pc 0.931<1<onehot 1.048=首个判别性正证据）→ pc+rich 重训三轴均无变化（D66）→ room638 HAR 首轮 13 类（probe pc 0.432 > none 0.305 +12.7pp，none 动态类全零）→ 任务口径修正（D72：18 类合并暴力，全部 1108 样本）→ 18 类矩阵八条（D73）：条件化 +13.8pp(probe)/+9.0pp(ft)、成色门 pc>onehot +9.6pp、self-ft 0.449 > scratch 0.413、跨家族 self>sionna_pc +4.2~5.4pp。遗留：pre_block 干净版重训待执行（~4-6h）；bend/jump 全口径垫底建议目检波形。
