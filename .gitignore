@@ -182,7 +182,7 @@ floorplan_dataset
 3D_dataset
 sionna_dataset
 sionna_dataset.tar*
-sionna_har_dataset/
+sionna_har_dataset
 
 # Train Shell Script
 XRF55_HAR/_*.sh
