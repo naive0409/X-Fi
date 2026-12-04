@@ -145,6 +145,46 @@ def load_config(path=None):
     return cfg
 
 
+@dataclass
+class HarGenConfig:
+    """HAR 感知语料生成参数（与 GenConfig 隔离的独立配置；单点真相在
+    sionna_gen/har_build.py，yaml 逐键覆盖）。RF 常量在 sionna_gen/har_rt.py。"""
+    out_root: str = 'sionna_har_dataset'
+    scene_root: str = 'sionna_dataset/scenes'   # 复用量产 2500 房间（零改动）
+    n_rooms: int = 400                          # 采样房间数
+    fps_out: float = 100.0
+    window_s: float = 3.0
+    n_max_frames: int = 320
+    seed_base: int = 2026                       # 规划采样种子
+    # 人体等效材质（har_rt.BODY_* 为执行常量，此处仅文档化口径）
+    body_permittivity: float = 45.0
+    body_conductivity: float = 1.5
+    # 采样矩阵配额
+    n_har_rooms_per_id: int = 2                 # HAR: 类×身份×房间×站位
+    n_har_spots_per_room: int = 2
+    pc_counts: tuple = (2, 3, 4)                # PC 多人序列每配额人数
+    pc_per_count: int = 180
+    pi_contexts_per_id: int = 20                # PI: 每身份补充上下文
+    identity_pool: str = 'rl'                   # 'rl' | 'biped'（重定向失败兜底）
+    samples_per_src: int = 1_000_000            # 共享 GPU 时可降（5e5 显存减半）
+    lod: str = 'full'                           # 'full' | '10k' | '5k' | '2.5k'
+
+
+def load_har_config(path=None):
+    "HAR 配置加载（同 load_config 语义，作用于 HarGenConfig）。"
+    cfg = HarGenConfig()
+    if path:
+        with open(path) as f:
+            over = yaml.safe_load(f) or {}
+        known = {f.name for f in fields(HarGenConfig)}
+        unk = set(over) - known
+        if unk:
+            raise KeyError(f'未知配置键: {sorted(unk)}')
+        for k, v in over.items():
+            setattr(cfg, k, v)
+    return cfg
+
+
 def scene_seed(cfg, scene_id):
     "每场景独立确定性种子（场景几何/设备布置/RT 同源）。"
     return int(cfg.seed_base) * 1_000_003 + int(scene_id)

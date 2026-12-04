@@ -644,3 +644,94 @@ raster vs none 的零样本差距 = "几何先验在多场景下是否可迁移"
 | 2026-11-28 | 配方二轮修订（用户目检驱动）：分房隔墙 0-2 面均匀、柱子圆柱/方柱各半（方柱边长 0.3-0.8m）、env_pc 全局按面积加权采样（修复逐 mesh 等额导致的门楣密度虚高 ~24×）、点云默认不含房顶 | 500 场景审计（无隔墙 33%、方柱/圆柱 249/225）+ 逐 mesh 密度复核全 ≈ 均值；pilot v5 重生成 |
 | 2026-11-28 | **量产 2500 场景完成**（用户定规模；GPU0 0-1249 chunk64 / GPU1 1250-2499 chunk16——GPU1 与其他用户训练任务共享分时） | 8.2-8.8h（分时拖慢 ~8×，独占卡 ~3h）；全套 QC 绿：0 坏场景、tau 交叉 99.95%、4×sanity PASS、人体 529/2500（21.2%，有遮挡 172）、几何 LOS 中位 64%、零路径>30% 场景 188、dataset 22GB（8.8MB/场景）|
 | 2026-11-28 | SIONNA_HANDOFF.md 并入本文档（§Phase PC）后删除；此后唯一维护本文档 | — |
+
+---
+
+## ⚡ Phase HAR：人体感知 CSI 语料（2026-12-04 交付）
+
+### HAR.0 概要
+
+独立于 2500 定位语料的**HAR 感知语料**（`sionna_har_dataset/`），支持 HAR/PC/PI 三类
+感知任务。基于 Isaac Sim 人物资产（biped_demo 骨架 ×21 缩放身份）+ 空室 RT + 解析
+人体信道模型叠加。
+
+**关键发现**：sionna-rt PathSolver `los=True` 不建模 LOS 遮挡（金属板放链路正上
+CSI 0.0 差异——ITU 薄墙模型直射径无条件计入）。因此人体信道效应采用解析模型
+后处理叠加替代 RT 逐帧人体求解。
+
+### HAR.1 语料设计
+
+| 项 | 值 |
+|---|---|
+| RF | 2.452GHz / 128 子载波 × 312.5kHz = 40MHz（ESP32 HT40 实测口径，bin64=DC@2452） |
+| 序列 | 3s × 100Hz = 300 帧 c64 |
+| TX/RX | 均静态（路由器口径）：TX 角落 2.12m，RX 双墙位 1.2m（胸口高度——LOS 穿越人体躯干） |
+| 活动（10 类）| walk / walk_slow / jog / stand_idle / wave / type_keyboard / sit_down / stand_up / fall / bend_pickup |
+| 人数 | 1–4 人（HAR 单人 + PC 多人） |
+| 身份 | 21 缩放 biped 身份（RL 体型比例：身高 0.85–1.15×） |
+| 房间 | 复用量产 2500 库 scene.xml（采样 400 间） |
+| 人体材质 | ITU wood + 自定义 εr=45/σ=1.5（人体等效参数） |
+| 站位分层 | strong（LOS ±0.10m）6:3:1 mid/weak |
+
+### HAR.2 语料统计
+
+| 指标 | 值 |
+|---|---|
+| 总序列 | 1800 |
+| 活动覆盖 | 10 类（每类 84 序列） |
+| 人数 | 1 人 1260 / 2 人 180 / 3 人 180 / 4 人 180 |
+| 身份 | 21 个，覆盖 2880 个身份标签 |
+| 磁盘 | 1.32 GB |
+| QC | 0 NaN / 0 缺失 / 0 损坏 |
+
+### HAR.3 管线架构
+
+```
+har_bake.py    Isaac 人物 × 片段 -> 100Hz 逐帧 PLY + 关节轨迹（usd-core 手工蒙皮）
+har_rt.py      空室 RT（无人体）-> 基线 CSI（1 次求解/序列）
+har_channel.py 人体信道解析模型 -> 逐帧扰动叠加
+har_build.py   编排器（采样矩阵 -> 烘焙 -> 空室 RT -> 模型叠加 -> 语料 + QC）
+```
+
+信道路径 = 空室 RT 基线 + 人体解析模型（LOS 阻挡衰减 + 双弹射散射）。
+无逐帧 RT 求解——人体效应用解析模型替代（RT 对人体 PLY 产生 0 响应，
+包括 LOS 阻挡/镜面/漫反射，金属板同样无效——ITU 薄墙模型约束）。
+
+### HAR.4 关键坑（gate 1a–3 排查记录）
+
+1. jointOrder 蒙皮配对：mesh jointOrder（跳过骨架根）≠ 骨架序，
+   官方 ComputeJointInfluences 重映射在本构建静默失效——需自行映射
+2. VtQuatf numpy 视图 (x,y,z,w)——实部在最后
+3. 片段单位混用：walk 系米 / SitAndStand/Fall 系厘米——需单位自检归一
+4. biped 内容 Y-up（stage 元数据 Z 不反映内容），RL 角色 Z-up
+5. 官方 AnimQuery 在 HML/组合阶段跨进程不稳定（有时恒零/有时正常）
+6. sionna-rt PathSolver los=True 不建模 LOS 遮挡（ITU 薄墙模型约束）
+7. 室内 mesh 相对路径需替换为绝对路径（load_scene 按调用目录解析）
+
+### HAR.5 采样矩阵
+
+- HAR 单人：10 类 × 21 身份 × 2 房间 × 2 站位 ≈ 840
+- PC 多人：人数 {2,3,4} × 180 序列 ≈ 540
+- PI 补充：21 身份 × 20 上下文 ≈ 420
+- 合计 ≈ 1800
+
+### HAR.6 运行命令
+
+```bash
+# 空室 RT + 解析人体信道模型
+CUDA_VISIBLE_DEVICES=0 python -m sionna_gen.har_build \
+    --config configs/sionna_gen/har_esp32.yaml \
+    --start 0 --num-sequences 900 --verbose-sequences
+CUDA_VISIBLE_DEVICES=1 python -m sionna_gen.har_build \
+    --config configs/sionna_gen/har_esp32.yaml \
+    --start 900 --num-sequences 900 --verbose-sequences
+# 多进程并行（8 进程）
+# 每进程分配不同 --start/--num-sequences 区间
+```
+
+### HAR.7 待做（v2）
+
+- RL 精确重定向（biped-bridge 两步法架构已实现于 har_retarget.py，时间box 1–2 天）
+- LOD 三档减面（可选提速）
+- jump 动作（需外部 mocap + retarget）
+- 训练侧 pc_data HAR reader（训练机任务）

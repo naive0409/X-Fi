@@ -1,0 +1,21 @@
+# HAR 感知语料生成预设（ESP32 HT40 实测口径对齐）
+# RF 常量在 sionna_gen/har_rt.py：fc 2.452GHz / 128 子载波 × 312.5kHz（bin64=DC）
+# 序列口径：3s × 100Hz = 300 帧；TX/RX 均静态（路由器口径）
+# 房间复用量产 2500 库 scene.xml；本语料独立于 sionna_dataset/
+out_root: sionna_har_dataset
+scene_root: sionna_dataset/scenes
+n_rooms: 400
+fps_out: 100.0
+window_s: 3.0
+n_max_frames: 320
+seed_base: 2026
+body_permittivity: 45.0
+body_conductivity: 1.5
+n_har_rooms_per_id: 2
+n_har_spots_per_room: 2
+pc_counts: [2, 3, 4]
+pc_per_count: 180
+pi_contexts_per_id: 20
+identity_pool: rl
+samples_per_src: 1000000         # 共享 GPU 时降到 500000
+lod: full
