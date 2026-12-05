@@ -1403,3 +1403,91 @@ CUDA_VISIBLE_DEVICES=<卡N> conda run -n xfi --no-capture-output python har_room
   | **none（无场景支路）** | 0.305 | 0.495 |
   **条件化增益**：probe 口径 **+12.6pp**、ft 口径 **+4.2pp**——**两种口径下均为正**。微调（encoder 可自由适配 room638）能回收大部分差距（none 0.305→0.495），但点云条件化仍保留 +4.2pp 净增益；冻结口径下差距最大（none 组 wave/bend/jump/pointleft 四类全零，pc 组无全零类）。**预训练增益**：ft(pc) − scratch = −5.3pp（域差距，维持 D69 判读）。
   **完整叙事定稿（Phase PC 真实环境章节）**：① 零样本条件化价值真实且大（冻结 +12.6pp，none 组动态类全零→pc 全非零）；② 微调可部分替代条件化（+4.2pp 残余增益），但"场景支路 + 其预训权重"仍净有益；③ 仿真预训练的 CSI-tokenizer 红利未跨域（scratch ≥ ft），跨域应配 room638 自 SSL（候选 ii）；④ 严格口径（按 run/session 划分）待做，绝对数字偏乐观。**与 Phase B 的对照**：floorplan 条件化在 DLoc 上同分布零增量；点云条件化在真实 HAR 上零样本 +12.6pp/微调 +4.2pp——条件化价值出现在"模型 otherwise 不知道环境"的口径（冻结/跨域），与 Phase B-v2 的机理教训自洽。
+
+## 13. Phase HAR-SYN：sionna_har 合成语料上的预训练 × 条件化 2×2 验证（2026-12-05，方案已批准并实施）
+
+### 13.1 背景与数据集接入（D74）
+
+**动机**：room638 章节（§12.8）收笔后——rich 物理监督路线弹尽（D66 三轴闭合），人工决策专注基本 pc 条件化；"公开的、有环境点云的感知数据集"经调研不存在（MM-Fi LiDAR 人体裁剪、ViWi/Raymobtime 无室内 LiDAR、DeepSense 人工排除）；因此人工在生成机用 sionna 生成人体感知语料 **sionna_har_dataset**（1800 序列，管线见 SIONNA_PIPELINE.md Phase HAR——本仓库对其与 sionna_gen/ 均只读消费，硬约束）。
+
+**数据集实测事实（agent 逐条扫描 + 抽验）**：
+- 1800 序列三个区：**seq<840 单人 HAR 区 = 10 类 × 84 完全均衡**（实测零违例）/ 840–1379 多人区（2/3/4 人 × 180）/ 1380+ PI 补充区（21 身份 × 20）。逐序列 `csi.npz`（csi (T,2,1,128) complex128 + csi_nohuman (2,128) 空室基线）+ `meta.json`（room/tx/rx/persons/rf）。磁盘 1.8G，QC 全 PASS。
+- **任务区只用 HAR 区**（本轮只做 HAR 任务，PC/PI 人工决策不做）。房间复用 2500 库 scene.xml，HAR 区涉及 **251 间**；env_pc 已批量导出 `data/har_env_pc/scene_<id>.npz`（export_har_env_pc.py 复用量产 pointcloud_exporter：面积加权 40960 → FPS 2048、不含房顶、seed 3407 与定位语料同约定；92M）。
+- **v1 已知局限（判读时必须记住，agent 实证）**：① 多人区 CSI = 空室基线逐位复刻（har_build.py "v1 多人暂用基线"——PC 任务 v1 不可解）；② 人体扰动对两个 RX 相同（按 rx0 链路几何算一次）；③ 幅度标定失衡：人体解析项比空室基线大 1–2 个数量级（抽 43 单人序列 30% 比值 >30×，极端 645×），LOS 阻挡项为频域平坦常数 → **能量跳变捷径存在**，controls 比以往更重要；④ walk 系 146 序列 267 帧（clip 窗口 2.667s），其余 300 帧。
+
+**新增文件（全部新文件，零改动现有文件）**：
+- `export_har_env_pc.py` — HAR 区房间 env_pc 批量导出（import sionna_gen.pointcloud_exporter，只复用零修改）
+- `csi_jepa/sionna_har_data.py` — SionnaHarCorpus/Dataset/collate（HAR 区装载、分层划分、env 装载）
+- `har_sionna_har_downstream.py` — probe/ft/scratch × scene-mode {pc,none,onehot,shuffled}
+- `configs/har_sionna_har.yaml`
+
+**设计决定（D74）**：
+- **CSI 表示**：幅度 |CSI| → (256,300) f32，通道 rx-major（RX0 128 SC + RX1 128 SC）；267 帧序列以自身逐通道均值填充到 300（避免 channel_std 归一后填充区呈非常数偏置）；数据层零归一化（陷阱 9），channel_std 统计量 = train split。har_csi patch (32,100) → grid (8,3)=24 CSI tokens（32 SC/行恰对齐 RX 边界）+ 64 pc tokens = 88。选幅度不选 re/im：与 room638 HAR 协议同构、可横向比较（re/im 变体留后续）。
+- **协议**：按类分层 85/15（seed 3407+17，多方法共用）、mirror 口径无 val、last-model headline、CE、results.json 含每类 acc + 混淆矩阵。
+- **预训源**：`PC_pc_sionna/last.pth`（2500 场景定位语料 pc 基座，20ep）。**partial transfer 实测 324 tensors 迁移 / 15 skipped**（CSI tokenizer 因 (2,256)→(256,300) 几何不同重初始化；场景支路 patch_net + transformer blocks 整体迁移——与 room638 迁移清单逐位同款）。none 构型 329/10（无场景支路，patch_net 键 unexpected 丢弃）。
+- **shuffled 语义**（fp 脚本同款）：模型本体按 pc 构建，仅 eval 期批内 randperm 场景错配——探针是否真读点云内容的反捷径检验。
+
+### 13.2 实验矩阵：预训轴 × 条件化轴（7 runs）
+
+| run name | 方法 | 预训 ckpt | 条件化 |
+|:--|:--|:--|:--|
+| HARSYN_scratch_none | scratch | — | none |
+| HARSYN_scratch_pc | scratch | — | pc |
+| HARSYN_probe_none | probe | PC_pc_sionna | none |
+| **HARSYN_probe_pc** | probe | PC_pc_sionna | **pc** |
+| HARSYN_probe_shuffled | probe | PC_pc_sionna | shuffled（eval 错配） |
+| HARSYN_ft_none | finetune | PC_pc_sionna | none |
+| **HARSYN_ft_pc** | finetune | PC_pc_sionna | **pc** |
+
+**判断轴（预注册）**：
+- ① **预训红利** = probe_pc − scratch_pc、ft_pc − scratch_pc（2500 场景定位语料预训在合成 HAR 上的迁移效果——本轮主问题）
+- ② **条件化增益 = pc − none**，三挡各测一次：scratch 挡（无预训时条件化是否有效）/ probe 挡（预训后的零样本条件化价值）/ ft 挡（微调后残余增益——room638 D70 的 +12.6pp/+4.2pp 结构是否复现）
+- ③ **反捷径** = shuffled ≪ pc ⇒ pc 支路真在读几何内容；shuffled ≈ pc ⇒ 条件化增益可疑（能量捷径或场景先验）
+
+**冒烟记录（agent，产物已清理）**：none 挡 probe/scratch/ft 三路径 + pc 挡 probe + shuffled 挡 probe，全链路（迁移清单/channel_std/训练/评估/results.json）正常；710/130 划分（每类 13 test）；单 run 约 12 步/epoch，V100 实测 ~1s/it，100 epochs 约 25–40 min/run。
+
+### 13.3 命令手册（训练由人工执行；先 nvidia-smi 挑卡；XRF55_HAR/ 下执行）
+
+```bash
+# env_pc 已由 agent 导出完毕（data/har_env_pc/ 251 间，2026-12-05）；如需重建：
+# conda run -n xfi python export_har_env_pc.py
+
+PS=pc_checkpoints/PC_pc_sionna/last.pth
+# 预训轴下界（scratch 2 挡）
+CUDA_VISIBLE_DEVICES=0 conda run -n xfi --no-capture-output python har_sionna_har_downstream.py --method har_scratch --scene-mode none --run-name HARSYN_scratch_none
+CUDA_VISIBLE_DEVICES=0 conda run -n xfi --no-capture-output python har_sionna_har_downstream.py --method har_scratch --scene-mode pc   --run-name HARSYN_scratch_pc
+# 预训轴主线（probe/ft × pc）
+CUDA_VISIBLE_DEVICES=0 conda run -n xfi --no-capture-output python har_sionna_har_downstream.py --method har_probe    --pretrained $PS --scene-mode pc --run-name HARSYN_probe_pc
+CUDA_VISIBLE_DEVICES=0 conda run -n xfi --no-capture-output python har_sionna_har_downstream.py --method har_finetune --pretrained $PS --scene-mode pc --run-name HARSYN_ft_pc
+# 条件化轴对照（none）+ 反捷径（shuffled）
+CUDA_VISIBLE_DEVICES=1 conda run -n xfi --no-capture-output python har_sionna_har_downstream.py --method har_probe    --pretrained $PS --scene-mode none --run-name HARSYN_probe_none
+CUDA_VISIBLE_DEVICES=1 conda run -n xfi --no-capture-output python har_sionna_har_downstream.py --method har_finetune --pretrained $PS --scene-mode none --run-name HARSYN_ft_none
+CUDA_VISIBLE_DEVICES=1 conda run -n xfi --no-capture-output python har_sionna_har_downstream.py --method har_probe    --pretrained $PS --scene-mode shuffled --run-name HARSYN_probe_shuffled
+```
+（7 条两两独立，可按上示分两卡并行；单 run 约 0.5h。）
+
+### 13.4 结果与判读（2026-12-05，人工执行 7 条；test=130，每类 13；单 seed）
+
+| run | overall acc | transfer |
+|:--|:--|:--|
+| scratch_none | **0.646** | — |
+| scratch_pc | 0.546 | — |
+| probe_none | 0.315 | 329/10 |
+| probe_pc | 0.292 | 324/15 |
+| probe_shuffled | 0.300 | 324/15 |
+| ft_none | 0.569 | 329/10 |
+| ft_pc | 0.623 | 324/15 |
+| ft_shuffled | 0.362 | 324/15 |
+
+**三轴判读（预注册兑现）**：
+① **预训红利**：probe 口径大负（pc 挡 −25.4pp / none 挡 −33.1pp——冻结跨域特征 + 随机重初始化 CSI tokenizer 的退化，与 room638 probe 退化同模式且更重）；ft 口径混合（**pc 挡 +7.7pp 正红利**——room638 上 sionna_pc ft 首次为负、此处转正；none 挡 −7.7pp）。
+② **条件化增益（pc − none）**：**仅 ft 挡为正（+5.4pp）**；probe 挡 −2.3pp、scratch 挡 **−10.0pp**（随机场景支路在 mean-pool 头下 = 池化噪声：64 个 pc tokens 占 73% 池化权重）。与 room638 结构相反（彼处 probe +12.6pp 最大、ft +4.2pp）——冻结层条件化价值在本语料不复现，条件化价值需微调适配后才显现。
+③ **反捷径**：probe 层 shuffled 0.300 ≈ pc 0.292（+0.8pp 噪声级）→ 冻结层无点云内容读取（与 ② 一致）；**ft 层反捷径控制缺失（无 ft_shuffled）**→ ft 挡 +5.4pp 无法区分"几何内容"vs"房间身份先验/优化噪声"。
+**每类观察**：probe 层 wave 0.08 三挡一致垫底；ft_pc 最好 type_keyboard/stand_up 0.85、最差 fall 0.38；scratch_pc bend_pickup 0.92。
+**局限（如实）**：单 seed；test=130（1 样本=0.77pp，scratch_none 0.646 与 ft_pc 0.623 的 2.3pp=3 样本，噪声级边缘）；v1 语料人体解析项主导 + 频域平坦阻挡捷径存在（D74 §13.1）；scratch_pc < scratch_none 的 −10pp 为单 seed 观察。
+**收笔候选叙事**：v1 合成 HAR 语料上，2500 场景预训的价值仅在"ft+pc"口径兑现（+7.7pp），冻结 probe 跨域退化加重（−25pp）；条件化增益仅 ft 挡 +5.4pp 且反捷径控制未闭合——**下一步缺口 = ft_shuffled（可选 ft_onehot）**，闭合后方能定语 ft 条件化的性质。
+
+**补充（2026-12-05，人工补跑 ft_shuffled）**：**HARSYN_ft_shuffled = 0.362**（per-class：sit_down 0.15/stand_up 0.23/walk_slow 0.15 塌陷，type_keyboard 0.62 存活）——较 ft_pc **−26.2pp**、较 ft_none **−20.8pp**。三轴收口：
+③ **反捷径闭合（ft 层）**：错配点云使 ft 从 0.623 塌到 0.362，且呈"**错配比没有更糟**"签名（0.362 < 0.569）——模型确实在读取点云的房间特异信息，且错误几何主动误导（房间→活动先验按设计近乎均匀，难以解释"有害先验"；"几何内容归一"解释自然涵盖此签名）。**③ 判定：ft 层条件化增益 +5.4pp 为真实内容读取**。
+**终局叙事（Phase HAR-SYN v1）**：v1 合成 HAR 语料上，2500 场景定位预训的价值在 ft+pc 口径兑现（红利 +7.7pp，room638 上为负、此处转正）；冻结 probe 跨域退化加重（−25pp）；**点云条件化的正价值存在但只在微调后显现（+5.4pp，反捷径闭合确认）**，冻结层条件化不复现（池化噪声机理：64 pc tokens 占 mean-pool 73% 权重）。
+**遗留口子（可选，不阻塞收笔）**：ft_onehot（房间 id 查表、无几何）可进一步区分"几何内容"vs"房间身份键控"；2×2 四角多 seed 压噪声（test=130，1 样本=0.77pp）。

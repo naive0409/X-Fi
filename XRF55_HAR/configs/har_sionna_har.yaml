@@ -1,0 +1,35 @@
+seed: 3407
+data:
+  seq_dir: ../sionna_har_dataset/sequences
+  env_dir: ../data/har_env_pc
+  train_frac: 0.85             # 按类分层 train/test（mirror 口径：无 val，last-model）
+  batch_size: 64
+  num_workers: 4
+model:                         # encoder 架构；PC_pc_sionna ckpt 部分迁移（blocks/场景支路）
+  dim: 256
+  depth: 8
+  num_heads: 4
+  ffn_dim: 1024
+  dropout: 0.0
+  scene_mode: pc               # pc（主）| none | onehot；shuffled = pc 本体 + eval 场景错配
+  n_patches: 64
+  patch_size: 32
+  geo_dropout: 0.0
+har_csi:                       # sionna_har CSI 几何（2 RX × 128 SC 幅度，rx-major）
+  channels: 256
+  time_steps: 300              # 3s @100Hz 标称（267 帧 walk 系逐通道均值填充）
+  patch_c: 32                  # 32 SC/patch 行（恰对齐 RX 边界：行 0-3=RX0，4-7=RX1）→ grid_c=8
+  patch_t: 100                 # 100 帧（1s）→ grid_t=3；CSI tokens = 8×3=24
+probe:                         # 冻结 encoder + 分类头（mean-pool 全 token → LN → Linear10）
+  lr: 0.001
+  weight_decay: 0.01
+  epochs: 100
+finetune:                      # mirror 配方（恒定 lr / wd 0.01 / last-model）
+  head_lr: 0.0001
+  backbone_lr: 0.0001
+  weight_decay: 0.01
+  epochs: 100
+log:
+  save_dir: ./har_eval_results
+_variant: "sionna_har 10-class HAR downstream (HAR zone seq<840, 84x10 balanced);\
+  amplitude (256,300); pretrain source = 2500-scene PC_pc_sionna (partial transfer)."
