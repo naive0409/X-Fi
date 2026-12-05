@@ -1,37 +1,37 @@
-"""har_rt：HAR 序列逐帧 RT（静态 TX/RX + 逐帧人体网格注入）。
+"""har_rt：HAR v2 RT 求解（空室基线复用 + strong 层逐帧人体 specular RT）。
 
-gate 2/3 已验证的同一路径正式化：
-  房间 = 量产 2500 库 scene.xml（人体注入，房间本体零改动）
-  TX = 房间自带 aps[0] 位置（角落 2.12m）；RX = 相距最远的两个墙位候选 @1.5m
-       （第二个 RX 与第一个同 solve，近零成本）
-  RF = HAR 口径 2.452GHz / 128 × 312.5kHz（bin64 = DC @ fc，ESP32 HT40 实测对齐）
-  人体 = 逐帧 PLY 经 XML 注入 + 站位矩阵（平移 + 朝向）
-  材质 = 人体等效参数（自定义 RadioMaterial，失败回退 ITU wood 并记录）
+v2 设计（探针 1/2/3 依据，2026-12-05）：
+  设备布局：TX 高度 U(0.8,1.6)m（AP 水平位置不变），RX = 全部墙位候选
+  （内缩 0.5m，剔除距 TX <2m 者——探针1 发现墙位候选可与 AP 角重合），
+  各自高度 U(0.8,1.6)m；一次 solve 全部解出（Receiver 边际成本近零）。
+  混合策略：逐帧人体 solve 仅 specular（确定性、无逐帧 MC 噪声）；
+  墙面漫散射在空室基线一次性解出（静态、跨帧一致）——ITU 材质默认
+  scattering_coefficient=0，diffuse_reflection=True 是空操作，漫散射
+  需显式设散射系数（build 的基线阶段负责）。
+  LOS 阻挡：PathSolver 的直射径不可被人体阻挡（ITU 薄墙模型），由解析
+  模型按 los=True − los=False 差分提取的真实直射径幅度叠加（探针1：
+  |h_los| 与自由空间预测比值 1.00）。
+  人体 PLY 已是世界系（bake 内摆位），注入用恒等变换（v1 存在二次摆位
+  缺陷：bake 与 XML 注入各摆位一次）。
 
-站位分层（信号强度一阶因素，gate 2 实测远离链路则扰动 <1e-6）：
-  tier 'strong' 视距线 ±0.5m 内 / 'mid' 0.5–2m / 'weak' >2m
+RF 口径不变：fc 2.452GHz / 128 子载波 × 312.5kHz（bin64 = DC @ fc，
+ESP32 HT40 实测对齐）。
 """
-import json
 import os
 import time
 
 import numpy as np
 
-# HAR RF preset（ESP32 HT40 实测口径）
 FC_HZ = 2.452e9
 N_SUB = 128
 DELTA_F_HZ = 312.5e3
-WALL_RX_Z = 1.2           # 胸口高度——LOS 穿越人体躯干（HAR 感知口径）
-SAMPLES_PER_SRC = 1_000_000     # 默认（gate2/3 验证口径）；共享 GPU 时可降
-SOLVER_KW = dict(max_depth=3, samples_per_src=SAMPLES_PER_SRC, synthetic_array=True,
-                 los=True, specular_reflection=True, diffuse_reflection=False,
-                 refraction=True, diffraction=False)
-
-# 人体等效材质（2.45GHz 肌肉等效文献均值量级；常数值近似，run 说明如实记录）
+WALL_INSET = 0.5
+TX_Z_RANGE = (0.8, 1.6)           # 设备高度范围（TX 不要太高——用户口径）
+RX_Z_RANGE = (0.8, 1.6)
 BODY_PERMITTIVITY = 45.0
-BODY_CONDUCTIVITY = 1.5          # S/m
-
-WALL_CANDIDATES_INSET = 0.5
+BODY_CONDUCTIVITY = 1.5           # S/m
+RT_SEED = 20261128
+SCATTER_COEFF = 0.4               # 墙面/家具漫散射系数（ITU 默认 0 = 无漫散射）
 
 
 def subcarrier_freqs():
@@ -39,38 +39,51 @@ def subcarrier_freqs():
     return FC_HZ + (np.arange(N_SUB) - 64) * DELTA_F_HZ
 
 
+def room_xml_raw(room_xml):
+    "读 scene.xml 并把相对 mesh 路径改绝对（mitsuba 无工作目录概念）。"
+    raw = open(room_xml).read()
+    mesh_abs = os.path.join(os.path.dirname(room_xml), 'meshes') + os.sep
+    return raw.replace('"meshes/', '"' + mesh_abs)
+
+
+def wall_candidates(meta, min_tx_dist=2.0):
+    "墙位候选（内缩 0.5m）水平坐标，剔除距 AP 水平 < min_tx_dist 者。"
+    w, d = meta['room']['w'], meta['room']['d']
+    ap = meta['aps'][0]
+    cands = [(WALL_INSET, WALL_INSET), (w - WALL_INSET, WALL_INSET),
+             (WALL_INSET, d - WALL_INSET), (w - WALL_INSET, d - WALL_INSET),
+             (w / 2, WALL_INSET), (w / 2, d - WALL_INSET),
+             (WALL_INSET, d / 2), (w - WALL_INSET, d / 2)]
+    return [c for c in cands
+            if np.hypot(c[0] - ap['x'], c[1] - ap['y']) >= min_tx_dist]
+
+
 def pick_rx_positions(room_meta):
-    "相距最远的两个墙位候选（@1.5m），且远离 TX。"
-    w, d = room_meta['room']['w'], room_meta['room']['d']
+    "v1 兼容：相距最远的两个墙位候选 @1.2m。仅旧脚本使用。"
+    cands = wall_candidates(room_meta)
     tx = np.array([room_meta['aps'][0]['x'], room_meta['aps'][0]['y']])
-    cands = [(WALL_CANDIDATES_INSET, WALL_CANDIDATES_INSET),
-             (w - WALL_CANDIDATES_INSET, WALL_CANDIDATES_INSET),
-             (WALL_CANDIDATES_INSET, d - WALL_CANDIDATES_INSET),
-             (w - WALL_CANDIDATES_INSET, d - WALL_CANDIDATES_INSET),
-             (w / 2, WALL_CANDIDATES_INSET), (w / 2, d - WALL_CANDIDATES_INSET),
-             (WALL_CANDIDATES_INSET, d / 2), (w - WALL_CANDIDATES_INSET, d / 2)]
     best, best_d = None, -1.0
     for i in range(len(cands)):
         for jj in range(i + 1, len(cands)):
             score = min(np.hypot(cands[i][0] - tx[0], cands[i][1] - tx[1]),
                         np.hypot(cands[jj][0] - tx[0], cands[jj][1] - tx[1]))
-            pair_d = np.hypot(cands[i][0] - cands[jj][0], cands[i][1] - cands[jj][1])
+            pair_d = np.hypot(cands[i][0] - cands[jj][0],
+                              cands[i][1] - cands[jj][1])
             if score > best_d:
                 best_d, best = score, (cands[i], cands[jj])
     rx0, rx1 = best
-    return (rx0[0], rx0[1], WALL_RX_Z), (rx1[0], rx1[1], WALL_RX_Z)
+    return (rx0[0], rx0[1], 1.2), (rx1[0], rx1[1], 1.2)
 
 
-def los_corridor_point(room_meta, tier, rng):
+def los_corridor_point(room_meta, rx_xy, tier, rng):
     "TX-RX 视距线上/附近的一个人体站位（tier: strong/mid/weak）。"
     tx = np.array([room_meta['aps'][0]['x'], room_meta['aps'][0]['y']])
-    rx0, rx1 = pick_rx_positions(room_meta)[:2]
-    rx = np.array(rx0[:2])
+    rx = np.asarray(rx_xy[:2], dtype=np.float64)
     u = rx - tx
     t = float(rng.uniform(0.35, 0.65))               # 链路中段（避开贴墙端点）
     on_line = tx + t * u
     if tier == 'strong':
-        off = float(rng.uniform(-0.10, 0.10))    # 人体中心贴 LOS——行走/摆臂稳定遮挡
+        off = float(rng.uniform(-0.10, 0.10))    # 人体中心贴 LOS——稳定遮挡
     elif tier == 'mid':
         off = float(rng.choice([-1, 1]) * rng.uniform(0.3, 1.5))
     else:
@@ -81,174 +94,216 @@ def los_corridor_point(room_meta, tier, rng):
     return (float(p[0]), float(p[1]))
 
 
-def solve_sequence(room_xml, persons, tx_xyz, rx_list, out_dir,
-                   seed=20261128, freqs=None, verbose=True,
-                   samples_per_src=None, body_mat='wood', body_perm=45.0,
-                   body_cond=1.5):
-    """逐帧多人体注入 + 双 RX solve。返回 (csi (T, len(rx), 128) c64,
-    csi_nohuman (len(rx), 128), timing dict)。
+def device_layout(meta, rng):
+    "房间布局实例的收发配置（TX 高度 + 各 RX 墙位高度独立抽样）。"
+    ap = meta['aps'][0]
+    return {'tx': (float(ap['x']), float(ap['y']),
+                   float(rng.uniform(*TX_Z_RANGE))),
+            'rx': [(float(x), float(y), float(rng.uniform(*RX_Z_RANGE)))
+                   for x, y in wall_candidates(meta)]}
 
-    persons: [(frames_dir, place_xy, place_yaw), ...] —— 每人一个烘焙帧目录
-    与站位；T = 各人帧数的最小值（逐帧对齐）。人体材质 = 人体等效参数
-    （加载后程序化覆写，失败回退 wood 并记录）。"""
-    import mitsuba as mi
-    from sionna.rt import load_scene, PlanarArray, PathSolver, Transmitter, Receiver
 
-    freqs = subcarrier_freqs() if freqs is None else freqs
-    persons = [dict(p) if isinstance(p, dict) else dict(zip(
-        ('frames_dir', 'place_xy', 'place_yaw'), p)) for p in persons]
-    per_person = []
-    for p in persons:
-        fs = sorted(f for f in os.listdir(p['frames_dir'])
-                    if f.startswith('frame_') and f.endswith('.ply'))
-        per_person.append([(os.path.join(p['frames_dir'], f), p) for f in fs])
-    n_frames = min(len(pp) for pp in per_person)
-    os.makedirs(out_dir, exist_ok=True)
-    room_xml_path = room_xml
-    raw = open(room_xml_path).read()
-    mesh_abs = os.path.join(os.path.dirname(room_xml_path), 'meshes') + os.sep
-    raw = raw.replace('"meshes/', '"' + mesh_abs)
-    # 人体材质定义插入到材质区（shapes 之前），shape 块插到 </scene> 前——
-    # 材质定义在 shapes 之后会被 sionna 材质注册忽略，导致整场景为空
-    mat_block = ('\t<bsdf type="itu-radio-material" id="mat-itu_wood_human">\n'
-                 '\t\t<string name="type" value="{mat_name}"/>\n'
-                 '\t\t<float name="thickness" value="0.1"/>\n'
-                 '\t</bsdf>\n')
-    mat_def = mat_block.format(mat_name=body_mat)
-    BLOCK = ('\t<shape type="ply" id="human_frame_{pi}">\n'
-             '\t\t<string name="filename" value="{ply}"/>\n'
-             '\t\t<boolean name="face_normals" value="true"/>\n'
-             '\t\t<transform name="to_world"><matrix value="{mat}"/></transform>\n'
-             '\t\t<ref id="mat-itu_wood_human" name="bsdf"/>\n'
-             '\t</shape>\n')
-    arr = PlanarArray(num_rows=1, num_cols=1, vertical_spacing=0.5,
-                      horizontal_spacing=0.5, pattern='iso', polarization='V')
-    solver = PathSolver(deterministic=True)
+def solver_kw(diffuse=False, sps=1_000_000):
+    return dict(max_depth=3, samples_per_src=int(sps), synthetic_array=True,
+                los=True, specular_reflection=True, diffuse_reflection=diffuse,
+                refraction=True, diffraction=False)
 
-    def frame_blocks(fi):
-        blocks = []
-        for pi in range(len(per_person)):
-            ply, p = per_person[pi][fi]
-            cy, sy = np.cos(p['place_yaw']), np.sin(p['place_yaw'])
-            mat = ' '.join(f'{v:.6f}' for v in
-                           [cy, -sy, 0, p['place_xy'][0],
-                            sy, cy, 0, p['place_xy'][1], 0, 0, 1, 0, 0, 0, 0, 1])
-            blocks.append(BLOCK.replace('{pi}', str(pi))
-                          .replace('{ply}', ply).replace('{mat}', mat))
-        return ''.join(blocks)
 
-    def load_with_human(fi):
-        xml = raw.replace('</scene>',
-                               mat_def + frame_blocks(fi) + '</scene>')
-        tmp = os.path.join(out_dir, f'_frame_{fi}.xml')
-        with open(tmp, 'w') as f:
-            f.write(xml)
-        scene = load_scene(tmp, merge_shapes=True)
-        os.remove(tmp)
-        return scene
-
-    def add_radios(scene):
-        scene.frequency = FC_HZ
-        scene.tx_array = arr
-        scene.rx_array = arr
-        scene.add(Transmitter(name='tx', position=mi.Point3f(*map(float, tx_xyz)),
-                              orientation=mi.Point3f(0., 0., 0.)))
-        for ri, r in enumerate(rx_list):
-            scene.add(Receiver(name=f'rx{ri}',
-                               position=mi.Point3f(*map(float, r)),
-                               orientation=mi.Point3f(0., 0., 0.)))
-
-    def set_body_material(scene):
-        "人体等效参数覆写（加载后键名无 mat-itu_ 前缀）；失败回退 wood 并注明。"
-        used = 'body'
-        try:
-            mats = scene.radio_materials
-            keys = [k for k in mats if 'wood_human' in k]
-            if keys:
-                for k in keys:
-                    mats[k].relative_permittivity = body_perm
-                    mats[k].conductivity = body_cond
-            else:
-                used = 'wood(fallback: 人体材质键未找到)'
-        except Exception as ex:
-            used = f'wood(fallback: {ex!r:.80})'
-        return used
-
-    kw = dict(SOLVER_KW)
-    if samples_per_src is not None:
-        kw['samples_per_src'] = int(samples_per_src)
-
-    def solve_csi(scene):
-        paths = solver(scene, seed=seed, **kw)
-        a, tau = paths.cir(normalize_delays=False, out_type='numpy')
-        a = np.asarray(a)
-        if a.ndim == 6:
-            a = a[..., 0]
-        h = a.reshape(len(rx_list), -1)                  # (n_rx, P)
-        ph = np.exp(-2j * np.pi * freqs[None, None, :]
-                    * np.asarray(tau).reshape(len(rx_list), -1)[:, :, None])
-        return (h[:, :, None] * ph).sum(axis=1).astype(np.complex64)
-
-    # 无人体基线（同收发）
-    noh_xml = os.path.join(out_dir, '_no_human.xml')
-    with open(noh_xml, 'w') as f:
-        f.write(raw.replace('</scene>', mat_def + '</scene>'))
-    scene = load_scene(noh_xml, merge_shapes=True)
-    add_radios(scene)
-    paths = solver(scene, seed=seed, **kw)
+def _cir_to_csi(paths, n_rx, freqs):
+    "CIR -> 频域 CSI (n_rx, F) complex64。"
     a, tau = paths.cir(normalize_delays=False, out_type='numpy')
     a = np.asarray(a)
     if a.ndim == 6:
         a = a[..., 0]
-    h = a.reshape(len(rx_list), -1)
+    h = a.reshape(n_rx, -1)
     ph = np.exp(-2j * np.pi * freqs[None, None, :]
-                * np.asarray(tau).reshape(len(rx_list), -1)[:, :, None])
-    csi_nohuman = (h[:, :, None] * ph).sum(axis=1).astype(np.complex64)
-    os.remove(noh_xml)
+                * np.asarray(tau).reshape(n_rx, -1)[:, :, None])
+    return (h[:, :, None] * ph).sum(axis=1).astype(np.complex64)
 
+
+_HUMAN_MAT_ID = 'mat-itu_wood_human'
+# 人体材质定义必须在 shapes 之前（材质块在 shapes 之后会被 sionna 注册
+# 忽略，导致整场景为空——v1 教训）；shape 无 to_world（PLY 已世界系）
+_HUMAN_MAT_XML = ('\t<bsdf type="itu-radio-material" id="%s">\n'
+                  '\t\t<string name="type" value="wood"/>\n'
+                  '\t\t<float name="thickness" value="0.1"/>\n'
+                  '\t</bsdf>\n' % _HUMAN_MAT_ID)
+_HUMAN_SHAPE_XML = ('\t<shape type="ply" id="human_p{pi}">\n'
+                    '\t\t<string name="filename" value="{ply}"/>\n'
+                    '\t\t<boolean name="face_normals" value="true"/>\n'
+                    '\t\t<ref id="%s" name="bsdf"/>\n'
+                    '\t</shape>\n' % _HUMAN_MAT_ID)
+
+
+def _load_scene_with(raw, frame_plys, tmp_path):
+    from sionna.rt import load_scene
+    blocks = _HUMAN_MAT_XML + ''.join(
+        _HUMAN_SHAPE_XML.format(pi=pi, ply=ply)
+        for pi, ply in enumerate(frame_plys))
+    with open(tmp_path, 'w') as f:
+        f.write(raw.replace('</scene>', blocks + '</scene>'))
+    scene = load_scene(tmp_path, merge_shapes=True)
+    os.remove(tmp_path)
+    return scene
+
+
+def _add_radios(scene, layout):
+    import mitsuba as mi
+    from sionna.rt import PlanarArray, Receiver, Transmitter
+    arr = PlanarArray(num_rows=1, num_cols=1, vertical_spacing=0.5,
+                      horizontal_spacing=0.5, pattern='iso', polarization='V')
+    scene.frequency = FC_HZ
+    scene.tx_array = arr
+    scene.rx_array = arr
+    scene.add(Transmitter(name='tx', position=mi.Point3f(*map(float,
+                                                                layout['tx'])),
+                          orientation=mi.Point3f(0., 0., 0.)))
+    for ri, r in enumerate(layout['rx']):
+        scene.add(Receiver(name=f'rx{ri}',
+                           position=mi.Point3f(*map(float, r)),
+                           orientation=mi.Point3f(0., 0., 0.)))
+    return len(layout['rx'])
+
+
+def set_body_material(scene, perm=BODY_PERMITTIVITY, cond=BODY_CONDUCTIVITY):
+    "人体等效参数覆写（加载后键名无 mat-itu_ 前缀）；失败回退 wood 并注明。"
+    used = 'body'
+    try:
+        keys = [k for k in scene.radio_materials if 'wood_human' in k]
+        if keys:
+            for k in keys:
+                scene.radio_materials[k].relative_permittivity = perm
+                scene.radio_materials[k].conductivity = cond
+        else:
+            used = 'wood(fallback: 人体材质键未找到)'
+    except Exception as ex:
+        used = f'wood(fallback: {ex!r:.80})'
+    return used
+
+
+def set_scatter_coefficient(scene, coeff=SCATTER_COEFF):
+    "墙面/家具漫散射系数（ITU 默认 0；vacuum/人体材质跳过）。返回改写键。"
+    touched = []
+    for k, mat in scene.radio_materials.items():
+        low = k.lower()
+        if 'vacuum' in low or 'human' in low:
+            continue
+        try:
+            mat.scattering_coefficient = coeff
+            touched.append(k)
+        except Exception:
+            pass
+    return touched
+
+
+def apply_mat_jitter(scene, jitter):
+    """材质域随机化：jitter = {关键字: (εr 倍率, σ 倍率)}，按材料键子串
+    匹配（键如 'itu_concrete' 含 'concrete'）。返回实际改写的键。"""
+    touched = []
+    for k, mat in scene.radio_materials.items():
+        low = k.lower()
+        if 'vacuum' in low or 'human' in low:
+            continue
+        for key, (fe, fs) in jitter.items():
+            if key in low:
+                try:
+                    mat.relative_permittivity = (float(mat.relative_permittivity)
+                                                 * fe)
+                    mat.conductivity = float(mat.conductivity) * fs
+                    touched.append(k)
+                except Exception:
+                    pass
+                break
+    return touched
+
+
+def baseline_solve(room_xml, layout, out_dir, sps=1_000_000, seed=RT_SEED,
+                   diffuse=True, scatter=True, mat_jitter=None, verbose=True):
+    """空室基线（无人体）：主 solve（diffuse+scatter）+ specular solve +
+    LOS 差分 solve（los=False）。返回 dict:
+      csi      (n_rx,F) 含漫散射基线（mid/weak 解析层叠加用）
+      csi_spec (n_rx,F) 纯 specular 基线（strong 层静态漫散射 = csi−csi_spec）
+      los_csi  (n_rx,F) 真实直射径 CSI（解析阻挡衰减作用其上）
+      timing   各 solve 毫秒
+    mat_jitter: 材质域随机化 {关键字: (εr 倍率, σ 倍率)}（探针3：散射系数
+    0.4 下静态漫散射占 |CSI| 的 26–121%，每实例一份抖动）。"""
+    from sionna.rt import PathSolver
+    raw = room_xml_raw(room_xml)
+    freqs = subcarrier_freqs()
+    os.makedirs(out_dir, exist_ok=True)
+    # 临时 XML 按 pid 唯一（多进程并行基线共用 out_dir，同名会互删）
+    scene = _load_scene_with(raw, [],
+                             os.path.join(out_dir, f'_b_{os.getpid()}.xml'))
+    n_rx = _add_radios(scene, layout)
+    if scatter:
+        set_scatter_coefficient(scene)
+    if mat_jitter:
+        apply_mat_jitter(scene, mat_jitter)
+    solver = PathSolver(deterministic=True)
+    timing = {}
+    t0 = time.perf_counter()
+    csi = _cir_to_csi(solver(scene, seed=seed, **solver_kw(diffuse, sps)),
+                      n_rx, freqs)
+    timing['main_ms'] = round((time.perf_counter() - t0) * 1e3)
+    t0 = time.perf_counter()
+    csi_spec = _cir_to_csi(solver(scene, seed=seed, **solver_kw(False, sps)),
+                           n_rx, freqs)
+    timing['spec_ms'] = round((time.perf_counter() - t0) * 1e3)
+    t0 = time.perf_counter()
+    kw = solver_kw(False, sps)
+    kw['los'] = False
+    los_off = _cir_to_csi(solver(scene, seed=seed, **kw), n_rx, freqs)
+    timing['los_ms'] = round((time.perf_counter() - t0) * 1e3)
+    if verbose:
+        print(f'  基线: main {timing["main_ms"]}ms spec {timing["spec_ms"]}ms '
+              f'los {timing["los_ms"]}ms ({n_rx} RX)')
+    return {'csi': csi, 'csi_spec': csi_spec, 'los_csi': csi_spec - los_off,
+            'timing': timing}
+
+
+def solve_frames(room_xml, frames_dirs, layout, out_dir, sps=1_000_000,
+                 seed=RT_SEED, frame_ids=None, verbose=True,
+                 perm=BODY_PERMITTIVITY, cond=BODY_CONDUCTIVITY):
+    """strong 层逐帧人体 specular RT（多人同帧注入；PLY 已世界系，恒等变换）。
+
+    frames_dirs: [dir, ...] 每人一个烘焙帧目录（frame_XXXX.ply）
+    返回 (csi (T, n_rx, F) complex64, timing)。T = 各人帧数最小值。"""
+    from sionna.rt import PathSolver
+    raw = room_xml_raw(room_xml)
+    freqs = subcarrier_freqs()
+    per_person = []
+    for fd in frames_dirs:
+        fs = sorted(f for f in os.listdir(fd)
+                    if f.startswith('frame_') and f.endswith('.ply'))
+        per_person.append([os.path.join(fd, f) for f in fs])
+    n_frames = min(len(pp) for pp in per_person)
+    ids = list(range(n_frames)) if frame_ids is None else list(frame_ids)
+    os.makedirs(out_dir, exist_ok=True)
+    solver = PathSolver(deterministic=True)
+    kw = solver_kw(False, sps)
+    n_rx = len(layout['rx'])
     csi_frames = []
     t_load = t_solve = 0.0
-    body_mat_used = 'body'
-    for fi in range(n_frames):
+    used = 'body'
+    for fi in ids:
         t0 = time.perf_counter()
-        scene = load_with_human(fi)
-        add_radios(scene)
-        body_mat_used = set_body_material(scene)
+        plys = [pp[fi] for pp in per_person]
+        scene = _load_scene_with(raw, plys,
+                                 os.path.join(out_dir, f'_f_{fi}.xml'))
+        _add_radios(scene, layout)
+        used = set_body_material(scene, perm, cond)
         t1 = time.perf_counter()
-        c = solve_csi(scene)
+        csi_frames.append(_cir_to_csi(solver(scene, seed=seed, **kw),
+                                      n_rx, freqs))
         t2 = time.perf_counter()
         t_load += t1 - t0
         t_solve += t2 - t1
-        csi_frames.append(c)
         if verbose and fi % 100 == 0:
-            print(f'  frame {fi}/{n_frames}  load {(t1-t0)*1e3:.0f}ms '
+            print(f'  frame {fi}/{len(ids)} load {(t1-t0)*1e3:.0f}ms '
                   f'solve {(t2-t1)*1e3:.0f}ms')
-    csi = np.stack(csi_frames)                       # (T, n_rx, 128)
-    timing = {'n_frames': n_frames, 'n_persons': len(persons),
-              'per_frame_ms': round((t_load + t_solve) / max(n_frames, 1) * 1e3),
-              'load_ms': round(t_load / max(n_frames, 1) * 1e3),
-              'solve_ms': round(t_solve / max(n_frames, 1) * 1e3),
-              'body_material': body_mat_used}
-    if verbose:
-        print(f'== {n_frames} 帧 x {len(persons)} 人, 单帧 {timing["per_frame_ms"]}ms '
-              f'(load {timing["load_ms"]} + solve {timing["solve_ms"]}), '
-              f'材质 {body_mat_used}')
-    return csi, csi_nohuman, timing
-
-
-if __name__ == '__main__':
-    import argparse
-    ap = argparse.ArgumentParser('单序列 RT 自检')
-    ap.add_argument('--room-scene', required=True)
-    ap.add_argument('--frames-dir', required=True)
-    ap.add_argument('--out', required=True)
-    ap.add_argument('--n-max', type=int, default=150)
-    args = ap.parse_args()
-    meta = json.load(open(os.path.join(args.room_scene, 'metadata.json')))
-    tx = (meta['aps'][0]['x'], meta['aps'][0]['y'], meta['aps'][0]['z'])
-    rx0, rx1 = pick_rx_positions(meta)
-    csi, csi_noh, timing = solve_sequence(
-        os.path.join(args.room_scene, 'scene.xml'), args.frames_dir,
-        (meta['room']['w'] / 2, meta['room']['d'] / 2), 0.0, tx, [rx0, rx1],
-        args.out, n_max=args.n_max)
-    print('csi', csi.shape, 'no-human', csi_noh.shape)
+    timing = {'n_frames': len(ids), 'n_persons': len(frames_dirs),
+              'per_frame_ms': round((t_load + t_solve) / max(len(ids), 1) * 1e3),
+              'load_ms': round(t_load / max(len(ids), 1) * 1e3),
+              'solve_ms': round(t_solve / max(len(ids), 1) * 1e3),
+              'body_material': used}
+    return np.stack(csi_frames), timing

@@ -1,0 +1,36 @@
+# HAR 感知语料生成预设 v2（ESP32 HT40 实测口径对齐；24h 版采样矩阵）
+# RF 常量在 sionna_gen/har_rt.py：fc 2.452GHz / 128 子载波 × 312.5kHz（bin64=DC）
+# 序列口径：3s 窗 × 100Hz = 300 帧；TX/RX 高度 U(0.8,1.6)m 布局实例内固定
+# 房间复用量产 2500 库 scene.xml（400 房间 × 2 布局实例）；人体信道统一
+# 增强解析模型（探针4：全场景逐帧人体 RT 不收敛，strong_rt 仅实验用）
+out_root: sionna_har_dataset_v2
+scene_root: sionna_dataset/scenes
+n_rooms: 400
+n_layouts: 2                      # 每房间 2 布局实例（TX/RX 高度 + 材质 ±20% 抖动）
+fps_out: 100.0
+window_s: 3.0
+window_stride_s: 0.5
+seed_base: 2026
+body_permittivity: 45.0
+body_conductivity: 1.5
+# 采样矩阵（生产单元数按 2026-12-05 定稿：3096 生产 / ~18.6k 窗口）
+id_draws: 2                       # 21 RL 体型 × 2 = 42 身份
+anthro_jitter: 0.08
+speed_factors: [0.8, 1.0, 1.25]
+mirror: true
+tier_probs: [0.32, 0.43, 0.25]
+bake_s_cycle: 6.0
+fall_bake_s: 3.0
+strong_rt: false
+sit_rooms_per_id: 2
+bend_rooms_per_id: 1
+fall_rooms_per_id: 2
+pc_counts: [2, 3, 4]
+pc_per_count: 80
+pi_prods_per_id: 1
+# RT
+rt_sps: 1000000
+baseline_sps: 1000000
+mat_jitter: 0.2
+scatter_coeff: 0.4
+workers: 12                       # LPT 分配进程数（produce 阶段 --worker k）

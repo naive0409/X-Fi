@@ -147,27 +147,44 @@ def load_config(path=None):
 
 @dataclass
 class HarGenConfig:
-    """HAR 感知语料生成参数（与 GenConfig 隔离的独立配置；单点真相在
-    sionna_gen/har_build.py，yaml 逐键覆盖）。RF 常量在 sionna_gen/har_rt.py。"""
-    out_root: str = 'sionna_har_dataset'
+    """HAR 感知语料生成参数 v2（24h 版采样矩阵，2026-12-05 与用户定稿；
+    单点真相在 sionna_gen/har_build.py，yaml 逐键覆盖）。RF 常量在
+    sionna_gen/har_rt.py。生产单元 = 身份×活动×房间布局实例×层级×速度×镜像；
+    不对称烘焙（strong 3s=1 窗逐帧 RT，mid/weak 6s=7 窗解析），窗口切片
+    stride 0.5s，划分按生产单元防泄漏。"""
+    out_root: str = 'sionna_har_dataset_v2'
     scene_root: str = 'sionna_dataset/scenes'   # 复用量产 2500 房间（零改动）
     n_rooms: int = 400                          # 采样房间数
+    n_layouts: int = 2                          # 每房间布局实例（TX/RX 高度+材质抖动）
     fps_out: float = 100.0
     window_s: float = 3.0
-    n_max_frames: int = 320
+    window_stride_s: float = 0.5                # 窗口切片步长
     seed_base: int = 2026                       # 规划采样种子
     # 人体等效材质（har_rt.BODY_* 为执行常量，此处仅文档化口径）
     body_permittivity: float = 45.0
     body_conductivity: float = 1.5
-    # 采样矩阵配额
-    n_har_rooms_per_id: int = 2                 # HAR: 类×身份×房间×站位
-    n_har_spots_per_room: int = 2
-    pc_counts: tuple = (2, 3, 4)                # PC 多人序列每配额人数
-    pc_per_count: int = 180
-    pi_contexts_per_id: int = 20                # PI: 每身份补充上下文
-    identity_pool: str = 'rl'                   # 'rl' | 'biped'（重定向失败兜底）
-    samples_per_src: int = 1_000_000            # 共享 GPU 时可降（5e5 显存减半）
-    lod: str = 'full'                           # 'full' | '10k' | '5k' | '2.5k'
+    # 采样矩阵
+    id_draws: int = 2                           # 21 RL 体型 × draws = 42 身份
+    anthro_jitter: float = 0.08                 # 人体测量学抽样轴内抖动
+    speed_factors: tuple = (0.8, 1.0, 1.25)     # 动作速度增强
+    mirror: bool = True                         # LOS 线镜像增广
+    tier_probs: tuple = (0.32, 0.43, 0.25)      # strong/mid/weak 层级占比
+    bake_s_cycle: float = 6.0                   # 常规生产烘焙时长（→7 窗）
+    fall_bake_s: float = 3.0                    # fall 事件对齐烘焙（→1 窗，保标签纯度）
+    strong_rt: bool = False                     # strong 层逐帧全场景人体 RT
+    # （探针4：2M/4M/8M 两两扰动差 >200% 不收敛——默认关闭，仅实验用）
+    sit_rooms_per_id: int = 2                   # 坐起周期生产配额（每身份每速度每镜像）
+    bend_rooms_per_id: int = 1
+    fall_rooms_per_id: int = 2
+    pc_counts: tuple = (2, 3, 4)                # PC 多人生产人数档
+    pc_per_count: int = 80
+    pi_prods_per_id: int = 1                    # PI 补充生产（×2 镜像）
+    # RT
+    rt_sps: int = 1_000_000                     # strong 逐帧 specular solve
+    baseline_sps: int = 1_000_000               # 空室基线（每实例 3 次 solve）
+    mat_jitter: float = 0.2                     # 材质 εr/σ ±20% 域随机化
+    scatter_coeff: float = 0.4                  # 墙面/家具漫散射系数
+    workers: int = 12                           # LPT 分配进程数（plan 时使用）
 
 
 def load_har_config(path=None):

@@ -117,15 +117,21 @@ def _quat_np_to_mat(q):
 
 
 def write_ply(path, verts, faces):
-    with open(path, 'w') as f:
-        f.write('ply\nformat ascii 1.0\nelement vertex %d\n'
-                'property float x\nproperty float y\nproperty float z\n'
-                'element face %d\nproperty list uchar int vertex_indices\n'
-                'end_header\n' % (len(verts), len(faces)))
-        for v in verts:
-            f.write('%.4f %.4f %.4f\n' % tuple(v))
-        for a, b, c in faces:
-            f.write('3 %d %d %d\n' % (a, b, c))
+    "binary PLY（mitsuba 解析 ASCII 比 binary 慢 ~10x——探针2 实测）。"
+    header = ('ply\nformat binary_little_endian 1.0\nelement vertex %d\n'
+              'property float x\nproperty float y\nproperty float z\n'
+              'element face %d\nproperty list uchar int vertex_indices\n'
+              'end_header\n' % (len(verts), len(faces))).encode('ascii')
+    v = np.ascontiguousarray(verts, dtype='<f4')
+    fc = np.ascontiguousarray(faces, dtype='<i4')
+    # face 块 = 1 字节计数 + 3×int32（uint8/int32 hstack 会提升到 int64，勿用）
+    blk = np.empty((len(fc), 13), dtype=np.uint8)
+    blk[:, 0] = 3
+    blk[:, 1:] = fc.view(np.uint8).reshape(len(fc), 12)
+    with open(path, 'wb') as f:
+        f.write(header)
+        f.write(v.tobytes())
+        f.write(blk.tobytes())
 
 
 def clip_stage_info(clip_path):
@@ -188,13 +194,24 @@ def transition_window(char_usd, clip_path, kind, clip_stage_info_fn=None):
 
 
 # ---------------------------------------------------------------- 烘焙主流程
+N_BODY_POINTS = 40               # 信道模型的人体表面散射点数（固定顶点子集）
+
+
 def bake_sequence(char_usd, clip_path, out_dir, fps_out=FPS_OUT, n_max=320,
                   window=None, place_xy=(0.0, 0.0), place_yaw=0.0,
-                  scale_xyz=(1.0, 1.0, 1.0), verbose=True):
+                  scale_xyz=(1.0, 1.0, 1.0), verbose=True,
+                  path_wps=None, n_frames=None, pingpong=False, speed_f=1.0):
     """角色 × 片段 -> 逐帧 PLY + meta.json。返回 meta dict。
 
     window: (t0_s, t1_s) 片段内秒窗；None = 全长。
-    place_xy/yaw: 烘焙时施加的世界平移/朝向（人体入房间站位）。
+    place_xy/yaw: 固定站位（世界平移/朝向）。
+    path_wps: (M,2) 世界系折线顶点——路径跟随模式（walk/jog 类）。逐帧骨盆
+              位移沿折线弧长映射（步速保持片段原速），朝向跟随切向；折线
+              走完后原地保持。与 place_xy/yaw 互斥。
+    n_frames: 显式输出帧数（时间拉伸 = 窗口时长 ≠ 帧数/100）；None = 窗长×fps。
+    pingpong: 往返映射（短片段填充长烘焙：wave/stand_idle/type）——内容时间
+              = 输出时间 × speed_f 对窗口长度的三角波。
+    speed_f: 时间拉伸系数（<1 慢放，>1 快放；前向模式由窗口长度体现）。
     scale_xyz: 身份缩放（逐身份体型差异——缩放参数化 biped 身份池；
                输出顶点与 pelvis 曲线按轴缩放，蒙皮数学不受影响）。"""
     from pxr import UsdSkel as _US  # noqa: F401  (确保 Skel 绑定已加载)
@@ -321,55 +338,152 @@ def bake_sequence(char_usd, clip_path, out_dir, fps_out=FPS_OUT, n_max=320,
             verts.append(o)
         return np.concatenate(verts, axis=0)
 
-    # 站位变换（世界追加：平移 + 绕 Z 朝向）
+    # 站位：固定模式 = 平移 + 绕 Z 朝向（世界追加）；路径模式 = 逐帧骨盆
+    # 锚定折线弧长 + 切向朝向。两种模式输出均为世界系（RT 注入用恒等变换）。
     cy, sy = np.cos(place_yaw), np.sin(place_yaw)
     place = np.array([[cy, -sy, 0, place_xy[0]],
                       [sy, cy, 0, place_xy[1]],
                       [0, 0, 1, 0],
                       [0, 0, 0, 1]], dtype=np.float64)
 
-    n_frames = min(n_max, int(round(dur * fps_out)))
-    tcs = np.linspace(t0_s * info['tps'], t1_s * info['tps'], n_frames,
-                      endpoint=False)
     hip_i = next((i for i, j in enumerate(skel_joints) if j.endswith('Pelvis')),
                  0)
-    pelvis_z, bboxes, joint_trajectory = [], [], []
+    n_out = (int(n_frames) if n_frames is not None
+             else min(n_max, int(round(dur * fps_out))))
+    if pingpong:
+        # 往返映射：内容时间 = 输出时间×speed_f 对窗口的三角波
+        span = max(t1_s - t0_s, 1e-6)
+        per = 2.0 * span
+        tt = (np.arange(n_out) / fps_out * speed_f) % per
+        tt = np.where(tt <= span, tt, per - tt)
+        tcs = np.clip(t0_s + tt, t0_s, t1_s) * info['tps']
+    else:
+        tcs = np.linspace(t0_s * info['tps'], t1_s * info['tps'], n_out,
+                          endpoint=False)
+
+    # 路径跟随预计算：骨盆父链逐帧位置（片段直读，仅链上关节，廉价）
+    pel_loc = None
+    Q = yaw_s = phi0 = None
+    if path_wps is not None:
+        chain = []
+        i = hip_i
+        while i >= 0:
+            chain.append(i)
+            i = int(parent_of[i])
+        chain.reverse()                                  # root -> pelvis
+        clip_k_of_skel = {}
+        for k, j in enumerate(cj):
+            i = idx_of.get(j, -1)
+            if i >= 0 and i not in clip_k_of_skel:
+                clip_k_of_skel[i] = k
+        pel_yup = []
+        for code in tcs:
+            tr = np.asarray(tr_attr.Get(float(code)))
+            ro = np.asarray(ro_attr.Get(float(code)))
+            Wc = None
+            for i in chain:
+                k = clip_k_of_skel.get(i)
+                if k is None:
+                    break
+                M = _quat_np_to_mat(ro[k])
+                M[:3, 3] = tr[k] * unit_scale
+                Wc = (skel_world @ M) if Wc is None else (Wc @ M)
+            pel_yup.append((Wc if Wc is not None else skel_world)[:3, 3])
+        pel_loc = np.asarray([(UP_Y2Z[:3, :3] @ p)[:2] for p in pel_yup])
+        pel_loc = pel_loc * np.asarray(scale_xyz)[None, :2]
+        # 骨盆弧长 -> 折线弧长映射（步速保持片段原速；走完原地保持）
+        P = pel_loc
+        s_loc = np.concatenate(
+            [[0.0], np.cumsum(np.linalg.norm(np.diff(P, axis=0), axis=1))])
+        wp = np.asarray(path_wps, dtype=np.float64)
+        s_wp = np.concatenate(
+            [[0.0], np.cumsum(np.linalg.norm(np.diff(wp, axis=0), axis=1))])
+        targets = np.minimum(s_loc, s_wp[-1])
+        Q = np.stack([np.interp(targets, s_wp, wp[:, 0]),
+                      np.interp(targets, s_wp, wp[:, 1])], axis=1)
+        dxy = np.diff(Q, axis=0)
+        yaw_t = np.arctan2(dxy[:, 1], dxy[:, 0])
+        yaw_t = np.concatenate([yaw_t, yaw_t[-1:]])
+        # 切向角平滑（unwrap -> 滑动均值 -> wrap），折角不再一帧内瞬转
+        yaw_u = np.unwrap(yaw_t)
+        kk = 5
+        pad = np.concatenate([np.full(kk, yaw_u[0]), yaw_u,
+                              np.full(kk, yaw_u[-1])])
+        yaw_s = np.convolve(pad, np.ones(2 * kk + 1) / (2 * kk + 1),
+                            mode='same')[kk:-kk]
+        D = P[-1] - P[0]
+        # 片段固有前进方向 = 骨盆水平位移方向；原地片段假设面朝局部 +x
+        phi0 = (float(np.arctan2(D[1], D[0]))
+                if np.linalg.norm(D) > 0.3 else 0.0)
+
+    # 人体表面散射点（信道模型输入）：固定顶点子集，逐帧随网格运动
+    n_verts_total = sum(len(p) for _, p, _, _, _ in meshes)
+    rng_bp = np.random.RandomState(20261205)
+    bp_idx = rng_bp.choice(n_verts_total,
+                           size=min(N_BODY_POINTS, n_verts_total),
+                           replace=False)
+
+    pelvis_z, bboxes, joint_trajectory, body_points = [], [], [], []
     for fi, code in enumerate(tcs):
         W = compose(code)
         Vr = lbs(W)                                       # 骨架空间（Y-up）
         V = (UP_Y2Z[:3, :3] @ Vr.T).T + UP_Y2Z[:3, 3]     # -> Z-up
         V = V * np.asarray(scale_xyz)                      # 身份缩放
-        V = (place[:3, :3] @ V.T).T + place[:3, 3]        # -> 站位
+        J = np.stack([(UP_Y2Z @ W[i])[:3, 3]
+                      for i in range(len(skel_joints))])
+        J = J * np.asarray(scale_xyz)
+        if pel_loc is not None:
+            d = yaw_s[fi] - phi0
+            c, s = np.cos(d), np.sin(d)
+            dvx, dvy = V[:, 0] - pel_loc[fi, 0], V[:, 1] - pel_loc[fi, 1]
+            V[:, 0] = c * dvx - s * dvy + Q[fi, 0]
+            V[:, 1] = s * dvx + c * dvy + Q[fi, 1]
+            jx, jy = J[:, 0] - pel_loc[fi, 0], J[:, 1] - pel_loc[fi, 1]
+            J[:, 0] = c * jx - s * jy + Q[fi, 0]
+            J[:, 1] = s * jx + c * jy + Q[fi, 1]
+        else:
+            V = (place[:3, :3] @ V.T).T + place[:3, 3]    # -> 站位
+            J = (place[:3, :3] @ J.T).T + place[:3, 3]
         off = 0
         faces_all = []
         for name, pts0, tris, I, Wt in meshes:
             faces_all.extend([(a + off, b + off, c + off) for a, b, c in tris])
             off += len(pts0)
         write_ply(os.path.join(out_dir, f'frame_{fi:04d}.ply'), V, faces_all)
-        pz = (UP_Y2Z @ W[hip_i])[2, 3]
-        pelvis_z.append(round(float(pz), 4))
-        # 关节世界位置（信道模型的人体关键点输入）
-        joint_pos_zup = np.stack([(UP_Y2Z @ W[i])[:3, 3]
-                                  for i in range(len(skel_joints))])
-        joint_trajectory.append(joint_pos_zup)
+        pelvis_z.append(round(float(J[hip_i, 2]), 4))
+        joint_trajectory.append(J.astype(np.float32))
+        body_points.append(V[bp_idx].astype(np.float32))
         bboxes.append({'min': V.min(axis=0).round(3).tolist(),
                        'max': V.max(axis=0).round(3).tolist()})
         if verbose and fi % 100 == 0:
-            print(f'  frame {fi}/{n_frames} z[{V[:,2].min():.2f},{V[:,2].max():.2f}]')
+            print(f'  frame {fi}/{n_out} z[{V[:,2].min():.2f},{V[:,2].max():.2f}]')
 
     meta = {'character': os.path.basename(char_usd), 'rig': 'clip-native',
             'clip': os.path.basename(clip_path),
             'clip_duration_s': round(info['duration_s'], 3),
             'window_s': [round(t0_s, 3), round(t1_s, 3)],
-            'fps_out': fps_out, 'n_frames': int(n_frames),
-            'place_xy': list(place_xy), 'place_yaw': place_yaw,
+            'fps_out': fps_out, 'n_frames': int(n_out),
+            'placement_mode': 'path' if pel_loc is not None else 'fixed',
             'scale_xyz': list(scale_xyz),
             'pelvis_z': pelvis_z, 'bbox': bboxes,
-            'n_verts': int(sum(len(p) for _, p, _, _, _ in meshes)),
-            'n_tris': int(sum(len(t) for _, _, t, _, _ in meshes))}
+            'n_verts': int(n_verts_total),
+            'n_tris': int(sum(len(t) for _, _, t, _, _ in meshes)),
+            'joints_space': 'world_zup_scaled_placed'}
+    if pel_loc is None:
+        meta['place_xy'] = list(place_xy)
+        meta['place_yaw'] = place_yaw
+    else:
+        meta['path_wps'] = np.asarray(path_wps).round(4).tolist()
+        meta['intrinsic_yaw'] = round(phi0, 4)
+        np.savez_compressed(os.path.join(out_dir, 'placement.npz'),
+                            path_xy=Q.astype(np.float32),
+                            path_yaw=yaw_s.astype(np.float32))
     np.save(os.path.join(out_dir, 'joint_trajectory.npy'),
-            np.asarray(joint_trajectory))
+            np.asarray(joint_trajectory, dtype=np.float32))
+    np.save(os.path.join(out_dir, 'body_points.npy'),
+            np.asarray(body_points, dtype=np.float32))
     meta['skel_joints'] = skel_joints
+    meta['body_point_indices'] = bp_idx.tolist()
     with open(os.path.join(out_dir, 'meta.json'), 'w') as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
     return meta

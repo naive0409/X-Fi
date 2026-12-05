@@ -735,3 +735,110 @@ CUDA_VISIBLE_DEVICES=1 python -m sionna_gen.har_build \
 - LOD 三档减面（可选提速）
 - jump 动作（需外部 mocap + retarget）
 - 训练侧 pc_data HAR reader（训练机任务）
+
+## ⚡ Phase HAR v2：感知语料 24h 版（2026-12-05 交付）
+
+### HAR2.0 概要
+
+`Phase HAR`（v1）的全面升级版（`sionna_har_dataset_v2/`），目标：**HAR/PC/PI 三任务
+支持力 ×11**，同时修复 v1 的多处几何/信道缺陷。五连探针（probe1–5，2026-12-05）
+定案信道方法论后全量生成。
+
+### HAR2.1 探针结论（信道方法论的证据链）
+
+| 探针 | 结论 |
+|---|---|
+| probe1 | **LOS 差分提取**：空室 solve 的 `los=True − los=False` 差分 = 直射径 CSI，\|h_los\| 与自由空间预测比值 **1.00**——解析阻挡衰减可作用在真实直射径幅度上 |
+| probe1 | samples 500k vs 1M：人体扰动相对误差 mean 28%——500k 不可用 |
+| probe2 | ITU 材质默认 `scattering_coefficient=0`：`diffuse_reflection=True` 是**空操作**（spec 与 diffuse 扰动逐位相同）；漫散射需显式设散射系数 |
+| probe2 | binary PLY：场景加载 55ms→8ms（ASCII 解析慢 ~10×） |
+| probe3 | 散射系数 0.4 下静态漫散射占 \|CSI\| 的 26–121%——显著分量，纳入空室基线（每实例一次，静态确定） |
+| probe3/4 | **全场景逐帧人体 RT 不收敛**：人体 specular 扰动在 2M/4M/8M 采样下两两差 >200%——路径计数随采样线性增长（凸面连续镜面区域），场和无稳定值。**这是放弃"strong 层逐帧真 RT"的依据**，非成本妥协 |
+| probe5 | 无房间局部场景人体扰动恒为零（无墙面把射线送回 RX）——"局部 RT 覆盖层"方案不成立 |
+
+**定案**：三层级统一增强解析模型 `CSI = 空室基线（含静态漫散射） + Σ人[表面 40 点
+Fresnel 散射 Γ(θ,f) + LOS 阻挡衰减（作用于真实直射径）]`。`strong_rt` 配置项保留
+供实验，默认关闭。
+
+### HAR2.2 v1 → v2 缺陷修复（v1 数据仍可用，但几何标签不保证）
+
+1. **人体几何从未生效**：v1 bake 的 `joint_trajectory.npy` 存未缩放/未摆位的骨架
+   局部坐标——信道模型看到的人体在世界原点附近，站位分层（strong=贴 LOS）从未
+   真正生效；v2 全部世界系化（body_points/joints 均已摆位缩放）
+2. **RT 注入二次摆位**：v1 bake 已摆位、XML 注入再摆一次；v2 注入恒等变换
+3. **多人序列无人人体效应**：v1 `har_build.py` 多人 CSI = 纯基线（PC 任务无信号）；
+   v2 逐人扰动求和
+4. **weak 层从未被采到**：v1 `rng.choice(['strong','mid','mid'], p=[0.6,0.3,0.1])`；
+   v2 tier_probs=[0.32,0.43,0.25]
+5. **散射定标**：Γ/(d1·d2) 律隐含 0.12 m²/点 ×40 点 ≈ 4.9 m² 有效面积（比人体轮廓
+   大一个量级）——v2 定标 `CAL·Γ·A_p·ang·sqrt(f/fc)/(λ·d1·d2)`，A_p=0.55 m²/K，
+   SCATTER_CAL=0.02（凸面粗糙体非镜向双站效率，锚定文献口径人体 CSI 变化 1–10%）；
+   pilot 实测典型扰动 0.5–8%，贴链路深阻挡 40–100%
+6. **层级对路径类失效**（v2 pilot 自检发现）：折线起点曾是全房间随机点；改为首点
+   强制 = 层级走廊站位
+7. **墙位候选与 AP 重合**（probe1 发现 d=0.0m）：候选剔除距 TX<2m
+
+### HAR2.3 语料设计
+
+| 项 | 值 |
+|---|---|
+| RF | 同 v1：2.452GHz / 128×312.5kHz / 3s 窗 ×100Hz（bin64=DC） |
+| RX 链路 | 全部墙位候选（6–8 个，剔除距 TX<2m），高度 U(0.8,1.6)m 各自独立 |
+| TX | AP 水平位置不变，高度 U(0.8,1.6)m（v1 固定 2.12m） |
+| 房间实例 | 400 房间 × 2 布局 = 800（TX/RX 高度 + 材质 εr/σ ±20% 抖动按实例） |
+| 空室基线 | 每实例 3 solve（漫散射主解 / specular / LOS 差分），全生产复用 |
+| 漫散射 | scattering_coefficient=0.4，静态并入基线 |
+| 身份 | 42 = 21 RL 体型 × 2 人体测量学抽样（轴内 ±8%） |
+| 动作 | walk/jog/walk_slow 沿折线跟随（首点=层级走廊位，步速保持片段原速）；sit 吸附可坐家具（无椅→地面坐变体；±3.0s 对称过渡窗）；bend 70% 吸附家具；fall 事件对齐切窗；wave/stand_idle/type 原生不足时 pingpong 填充 |
+| 增广 | 速度 {0.8,1.0,1.25}×（时间拉伸）；LOS 线镜像 ×2（站位/路径反射，网格不翻转） |
+| 窗口 | 6s 生产 → 7 窗（3s 窗 stride 0.5s）；fall 事件对齐 3s → 1 窗（保标签纯度） |
+| 索引 | 窗口不落盘：`windows/*.jsonl`（按 (prod, t0_frame) 切片）；**train/test 划分按生产单元**，防重叠窗泄漏 |
+
+### HAR2.4 采样矩阵与规模（vs v1）
+
+| 组 | 生产 | 窗口 | v1 对照 |
+|---|---|---|---|
+| A 循环类 ×6（walk/jog/walk_slow/stand_idle/wave/type） | 每类 252 | 每类 1764 | 84–238 |
+| B 坐起周期（sit_down/stand_up 共享，窗标签按相位拆分：1008/2520） | 504 | 3528 | 各 84 |
+| C bend_pickup | 252 | 1764 | 84 |
+| D fall | 504 | 504 | 84 |
+| E PC 多人 {2,3,4} | 240 | ~1680 | 540（无人效应） |
+| F PI 补充 | 84 | ~588 | 420 |
+| **合计** | **3096** | **~18,648** | 1800（×10.4） |
+
+层级 strong/mid/weak = 967/1322/807；PI 每身份窗数 ~470（v1 ~137 人次）。
+
+### HAR2.5 生成成本（实测/pilot）
+
+| 项 | 实测 |
+|---|---|
+| 单生产 | bake 30–104s（binary PLY 后比 v1 快 ~2×）+ 解析模型 1–2s |
+| 空室基线 | ~6s/实例 × 800 ≈ 1.3h GPU（串行） |
+| 全量 | 12 LPT worker 并行，预计 ~4–5h wall（v1：4–5h 但只有 1800 序列且拖尾 1.86×） |
+| 存储 | ~15–20 GB（csi c64 + joints/body_points f32；v1 1.9GB） |
+
+调度：成本估计 LPT（负载差 <1%）+ 生产级断点续跑（spec_fp 指纹）。
+
+### HAR2.6 运行命令
+
+```bash
+PY=/home/wr/.conda/envs/sionna/bin/python
+CFG=sionna_gen/har_esp32_v2.yaml
+$PY -m sionna_gen.har_build --config $CFG --plan          # 采样矩阵+LPT -> plan.json
+$PY -m sionna_gen.har_build --config $CFG --phase baselines
+for k in {0..11}; do
+  nohup $PY -m sionna_gen.har_build --config $CFG --phase produce --worker $k \
+      > sionna_har_dataset_v2/worker_$k.log 2>&1 &
+done
+```
+
+### HAR2.7 已知限制与待做
+
+- 身份 = 缩放克隆（体型比例+步态尺度）——PI 的 sim-to-real 是三任务最大风险；
+  DH 第二网格接入仍为中期项
+- ESP32 前端损伤（噪声/CFO/AGC/子载波抽取）按用户决定暂不建模——sim2real
+  最大不确定性
+- 地面坐 clip 固有轻微入地（−0.09m，QC 记录项 ×458，全库唯一 QC 类型）
+- sit_down 1008 窗低于其他循环类（1764）——过渡窗相位拆分固有；fall 504 为标签纯度设计
+- SCATTER_CAL=0.02 为经验折减，如需可与实测 CSI 幅度分布做标定
+- RL 精确重定向 / LOD / jump 同 v1 待做
