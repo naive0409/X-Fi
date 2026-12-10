@@ -23,6 +23,7 @@ CSI 表示与 v1 逐位同款：切窗 [t0:t0+300]（全库窗口恰 300 帧零�
 import glob
 import json
 import os
+import sys
 from collections import OrderedDict
 
 import numpy as np
@@ -71,11 +72,21 @@ class SionnaHarV2Corpus:
 
     def __init__(self, task='har', seq_dir=SEQ_DIR, win_dir=WIN_DIR,
                  env_dir=ENV_DIR, train_frac=0.85, seed=3407, pc_balanced=False,
-                 delta_baseline=False, room_holdout=0):
+                 delta_baseline=False, room_holdout=0, input_mode='raw',
+                 awgn_snr_db=None):
         assert task in TASKS, task
+        assert input_mode in ('raw', 'dev', 'detrend'), input_mode
         self.task, self.seq_dir, self.env_dir = task, seq_dir, env_dir
-        self.delta_baseline = bool(delta_baseline)   # Δcsi = 窗 − 空室基线（已知空室先验）
+        self.delta_baseline = bool(delta_baseline)   # Δcsi = 窗 − 空室基线（已知空室先验；仅诊断口径）
         self.room_holdout = int(room_holdout)        # >0 = 留房划分（未见房间泛化口径）
+        # input_mode 口径（train/serving 一致性：部署时必须同样可得）：
+        #   'raw'     原始物理 CSI（静态场完美可记忆——D75 raw 域失败口径）
+        #   'dev'     接收机等效观测层（har_receiver：栅格偏移+射频响应+相位；
+        #             D81 实测 har 0.141≈raw——nuisance 随机化 ≠ 去除，假设证伪）
+        #   'detrend' 逐窗复数均值减除（部署可得的 DC 去除——显式去静态；准静态
+        #             身体阴影同被移除，stand_idle 类按"低动态能量"线索残存）
+        self.input_mode = input_mode
+        self.awgn_snr_db = awgn_snr_db
         wins = load_windows(win_dir)
         by_prod = OrderedDict()
         for w in wins:
@@ -208,11 +219,25 @@ class V2WindowDataset(torch.utils.data.Dataset):
     def __getitem__(self, i):
         s = self.corpus.samples[int(self.indices[i])]
         csi = self._prod_csi(s['prod'])[s['t0']:s['t0'] + T_CANON]
+        mode = getattr(self.corpus, 'input_mode', 'raw')
+        if mode == 'detrend':                             # 逐窗复数均值减除（部署可得去静态）
+            csi = csi - csi.mean(axis=0, keepdims=True)
+        elif mode == 'dev':
+            if ROOT not in sys.path:
+                sys.path.insert(0, ROOT)
+            from sionna_gen.har_receiver import apply_receiver_layer, window_rng
+            csi = apply_receiver_layer(csi, window_rng(s['prod'], s['t0']))
         if self.corpus.delta_baseline:                    # Δcsi：减同 (room,layout) 空室基线
             bkey = (s['room'], s['layout'])
             if bkey not in self._base_cache:
                 self._base_cache[bkey] = self.corpus.baseline_csi(*bkey)
             csi = csi - self._base_cache[bkey][None, :, :]   # (300,7,128) 全宽广播
+        if self.corpus.awgn_snr_db is not None:
+            if ROOT not in sys.path:
+                sys.path.insert(0, ROOT)
+            from sionna_gen.har_receiver import add_awgn, window_rng
+            rng = window_rng(s['prod'], s['t0'], seed=777)   # 噪声种子独立于观测层
+            csi = add_awgn(csi, self.corpus.awgn_snr_db, rng)
         amp = np.abs(csi[:, :N_RX_USED, :]).astype(np.float32)   # (300,2,128)
         amp = amp.reshape(amp.shape[0], -1).T                    # (256,300) rx-major
         return {'csi': np.ascontiguousarray(amp[:, :T_CANON]),

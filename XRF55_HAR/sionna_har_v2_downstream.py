@@ -141,7 +141,13 @@ def main():
     parser.add_argument('--pc-balanced', action='store_true',
                         help='pplcnt 生产级平衡子样（1 人窗 68/12 生产）')
     parser.add_argument('--delta-baseline', action='store_true',
-                        help='Δcsi 特征：窗 − 空室基线（已知空室先验，协议如实记录）')
+                        help='Δcsi 特征：窗 − 空室基线（已知空室先验，协议如实记录；仅诊断口径）')
+    parser.add_argument('--input-mode', type=str, default=None,
+                        choices=['raw', 'dev', 'detrend'],
+                        help='dev=接收机等效观测层（D81 证伪：随机化≠去除）；'
+                             'detrend=逐窗复数均值减除（部署可得的显式去静态）')
+    parser.add_argument('--snr-db', type=float, default=None,
+                        help='dev/raw 口径附加 AWGN（缺省不加噪）')
     parser.add_argument('--split', type=str, default='prod',
                         choices=['prod', 'room'],
                         help='prod=生产分层（缺省）；room=留房 loso-room（未见房间泛化）')
@@ -174,15 +180,26 @@ def main():
     # ---- 数据
     dc = cfg['data']
     delta_bl = bool(args.delta_baseline or dc.get('delta_baseline', False))
+    input_mode = args.input_mode or dc.get('input_mode', 'raw')
+    snr_db = args.snr_db if args.snr_db is not None else dc.get('snr_db')
     corpus = SionnaHarV2Corpus(task=args.task, seq_dir=dc.get('seq_dir'),
                                win_dir=dc.get('win_dir'), env_dir=dc.get('env_dir'),
                                train_frac=dc.get('train_frac', 0.85),
                                seed=cfg['seed'],
                                pc_balanced=(args.pc_balanced and args.task == 'pplcnt'),
                                delta_baseline=delta_bl,
-                               room_holdout=(80 if args.split == 'room' else 0))
+                               room_holdout=(80 if args.split == 'room' else 0),
+                               input_mode=input_mode, awgn_snr_db=snr_db)
     if delta_bl:
         print('delta_baseline: 特征 = |窗 CSI − 空室基线|（已知空室先验，协议声明）')
+    if input_mode == 'dev':
+        print('input_mode=dev: 接收机等效观测层（栅格偏移/射频响应/相位随机化，'
+              '确定性 (prod,t0) 派生——部署可得口径，不依赖空室基线）')
+    elif input_mode == 'detrend':
+        print('input_mode=detrend: 逐窗复数均值减除（部署可得的显式去静态；'
+              '准静态身体阴影同被移除）')
+    if snr_db is not None:
+        print(f'AWGN: {snr_db} dB')
     tr, te = corpus.splits()
     print(f'train {len(tr)} / test {len(te)} | classes {corpus.n_classes}')
     n_workers = int(dc.get('num_workers', 4))
@@ -260,6 +277,8 @@ def main():
                              f'sionna_har_v2_stats_{args.task}'
                              f'{"_bal" if args.pc_balanced else ""}'
                              f'{"_db" if delta_bl else ""}'
+                             f'{"_dev" if input_mode == "dev" else ""}'
+                             f'{"_detrend" if input_mode == "detrend" else ""}'
                              f'{"_room" if args.split == "room" else ""}.npz')
         mean, std = channel_stats(corpus, tr, device,
                                   n_sub=int(dc.get('stats_subsample', 2000)),
@@ -350,6 +369,7 @@ def main():
                    'split': args.split,
                    'pc_balanced': bool(args.pc_balanced and args.task == 'pplcnt'),
                    'delta_baseline': delta_bl,
+                   'input_mode': input_mode, 'snr_db': snr_db,
                    'transfer': {'tensors': n_transfer, 'skipped': n_skip},
                    'n_train': len(tr), 'n_test': len(te),
                    'accuracy': acc, 'macro_acc': macro,
