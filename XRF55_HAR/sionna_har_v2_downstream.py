@@ -1,0 +1,366 @@
+"""sionna_har_v2_downstream.py — sionna_har_v2 三任务下游（Phase HAR-SYN v2，D75）。
+
+任务（--task）：har（10 类单人活动）/ pplcnt（人数 4 类）/ pplid（42 类身份）。
+方法（--method）：har_probe / har_finetune / har_scratch（预训源 = 2500 场景
+PC_pc_sionna，partial transfer 与 v1/room638 逐位同款）。
+条件化（--scene-mode）：pc（房间点云）/ none / onehot / shuffled（pc 本体 + eval
+批内场景错配）。
+
+协议：生产级 85/15 划分三任务共用（窗口重叠防泄漏，README §6）；mirror 口径
+（恒定 lr、无 val、last-model）。pplcnt 类不平衡（91:3:3:3）：类频反权 CE
+（权重均值 1）+ results.json 报 overall / macro / 恒猜多数类基线 / 每类 / 混淆。
+channel_std 统计量 = train 窗固定子样（stats_subsample），磁盘缓存跨 run 复用。
+
+Run from XRF55_HAR/（先 python export_har_env_pc.py --v2 补齐 env_pc）。
+"""
+import argparse
+import json
+import os
+from datetime import datetime
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+import yaml
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+try:
+    from torch.utils.tensorboard import SummaryWriter
+except ImportError:  # pragma: no cover
+    SummaryWriter = None
+
+from csi_jepa.sionna_har_v2_data import (SionnaHarV2Corpus, V2WindowDataset,
+                                         sionna_har_v2_collate, T_CANON)
+from csi_jepa.pointcloud import PCSIJEPA, PatchProvider
+
+
+class ClsHead(torch.nn.Module):
+    "镜像 classification_head 协议：mean-pool 全 token → LN → Linear(n_classes)。"
+
+    def __init__(self, dim=256, n_classes=10):
+        super().__init__()
+        self.norm = torch.nn.LayerNorm(dim)
+        self.fc = torch.nn.Linear(dim, n_classes)
+
+    def forward(self, tokens):
+        return self.fc(self.norm(torch.mean(tokens, dim=1)))
+
+
+def window_amp(corpus, sample_idx):
+    "单窗幅度 (256,300)（stats 计算用，与 V2WindowDataset.__getitem__ 同式样含 Δ 基线）。"
+    s = corpus.samples[int(sample_idx)]
+    path = os.path.join(corpus.seq_dir, f"prod_{s['prod']:05d}", 'csi.npz')
+    with np.load(path) as f:
+        csi = f['csi'][s['t0']:s['t0'] + T_CANON]
+    if corpus.delta_baseline:
+        csi = csi - corpus.baseline_csi(s['room'], s['layout'])[None, :, :]
+    amp = np.abs(csi[:, :2, :]).astype(np.float32)
+    return np.ascontiguousarray(amp.reshape(amp.shape[0], -1).T[:, :T_CANON])
+
+
+def channel_stats(corpus, tr, device, n_sub=2000, cache=None, seed=3407):
+    "train 窗固定子样的逐通道 mean/std（磁盘缓存跨 run 复用）。"
+    if cache and os.path.exists(cache):
+        with np.load(cache) as f:
+            print(f'channel_std: 载入缓存 {cache}（n={int(f["n"])}）')
+            return (torch.as_tensor(f['mean'], device=device).unsqueeze(-1),
+                    torch.as_tensor(f['std'], device=device).unsqueeze(-1))
+    rng = np.random.RandomState(seed + 31)
+    sub = rng.permutation(tr)[:min(n_sub, len(tr))]
+    m, sd = [], []
+    for i in tqdm(sub, desc='channel_stats'):
+        amp = window_amp(corpus, i)
+        m.append(amp.mean(axis=1))
+        sd.append(amp.std(axis=1))
+    mean = np.mean(m, axis=0)
+    std = np.clip(np.std(np.stack(sd), axis=0), 1e-6, None)
+    if cache:
+        np.savez(cache, mean=mean, std=std, n=len(sub),
+                 meta=json.dumps({'subsample': int(len(sub)), 'seed': seed}))
+        print(f'channel_std: 已缓存 {cache}（n={len(sub)}）')
+    return (torch.as_tensor(mean, device=device).unsqueeze(-1),
+            torch.as_tensor(std, device=device).unsqueeze(-1))
+
+
+_ENV_CACHE = {}
+
+
+def corpus_env(corpus, scene_idx):
+    "房间点云缓存（下标 = scenario id）。"
+    if scene_idx not in _ENV_CACHE:
+        _ENV_CACHE[scene_idx] = corpus.scene_env_points(scene_idx)
+    return _ENV_CACHE[scene_idx]
+
+
+def scene_tokens_for(encoder, provider, corpus, batch, device, perm=None):
+    "唯一场景分组 pc tokens（perm 非 None = eval 期场景错配）。"
+    scen = batch['scenario'].to(device)
+    scen_eff = scen[perm] if perm is not None else scen
+    if encoder.scene_mode == 'none':
+        return None
+    uniq, inv = torch.unique(scen_eff, return_inverse=True)
+    keys = [corpus.scenes[int(u)]['key'] for u in uniq.tolist()]
+    pts = [provider.get(k, corpus_env(corpus, int(u))) for k, u in
+           zip(keys, uniq.tolist())]
+    patches = torch.as_tensor(np.stack([p['patches'] for p in pts]), device=device)
+    center_norm = torch.as_tensor(np.stack([p['center_norm'] for p in pts]),
+                                  device=device).float()
+    if encoder.scene_mode == 'onehot':
+        s = encoder.scene(center_norm, uniq)
+    else:
+        s = encoder.patch_net(patches, center_norm)
+    return s[inv]
+
+
+@torch.no_grad()
+def evaluate(encoder, head, loader, device, provider, corpus, eval_perm=False):
+    encoder.eval()
+    head.eval()
+    preds, labels = [], []
+    for batch in tqdm(loader, desc='eval'):
+        csi = batch['csi'].to(device)
+        perm = torch.randperm(csi.size(0), device=device) if eval_perm else None
+        s_tokens = scene_tokens_for(encoder, provider, corpus, batch, device, perm)
+        z = encoder(csi, scene_tokens=s_tokens)
+        preds.append(head(z).argmax(dim=1).cpu().numpy())
+        labels.append(batch['label'].numpy())
+    return np.concatenate(preds), np.concatenate(labels)
+
+
+def main():
+    parser = argparse.ArgumentParser('sionna_har_v2 三任务下游')
+    parser.add_argument('--task', required=True, choices=['har', 'pplcnt', 'pplid'])
+    parser.add_argument('--method', required=True,
+                        choices=['har_probe', 'har_finetune', 'har_scratch'])
+    parser.add_argument('--pretrained', type=str, default=None,
+                        help='2500 场景预训 ckpt（probe/finetune 必填；scratch 免）')
+    parser.add_argument('--config', type=str, default='configs/sionna_har_v2.yaml')
+    parser.add_argument('--scene-mode', type=str, default=None,
+                        choices=['pc', 'none', 'onehot', 'shuffled'])
+    parser.add_argument('--pc-balanced', action='store_true',
+                        help='pplcnt 生产级平衡子样（1 人窗 68/12 生产）')
+    parser.add_argument('--delta-baseline', action='store_true',
+                        help='Δcsi 特征：窗 − 空室基线（已知空室先验，协议如实记录）')
+    parser.add_argument('--split', type=str, default='prod',
+                        choices=['prod', 'room'],
+                        help='prod=生产分层（缺省）；room=留房 loso-room（未见房间泛化）')
+    parser.add_argument('--epochs', type=int, default=None)
+    parser.add_argument('--limit-train-batches', type=int, default=0)
+    parser.add_argument('--run-name', type=str, default=None)
+    parser.add_argument('--save-json', type=str, default=None)
+    args = parser.parse_args()
+
+    with open(args.config) as f:
+        cfg = yaml.safe_load(f)
+    if args.epochs is not None:
+        cfg['probe']['epochs'] = args.epochs
+        cfg['finetune']['epochs'] = args.epochs
+
+    device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+    print(f'Available downstream resources: {device}; task = {args.task}; '
+          f'method = {args.method}')
+    torch.manual_seed(cfg['seed'])
+
+    run_name = (args.run_name or datetime.now().strftime('%Y%m%d_%H%M%S')
+                ).replace(os.sep, '_')
+    run_dir = os.path.join(cfg['log']['save_dir'], run_name)
+    os.makedirs(run_dir, exist_ok=True)
+    with open(os.path.join(run_dir, 'config.yaml'), 'w') as f:
+        yaml.safe_dump(cfg, f, sort_keys=False)
+    tb_writer = SummaryWriter(log_dir=run_dir) if SummaryWriter is not None else None
+    print(f'run name: {run_name}\nrun dir:   {run_dir}')
+
+    # ---- 数据
+    dc = cfg['data']
+    delta_bl = bool(args.delta_baseline or dc.get('delta_baseline', False))
+    corpus = SionnaHarV2Corpus(task=args.task, seq_dir=dc.get('seq_dir'),
+                               win_dir=dc.get('win_dir'), env_dir=dc.get('env_dir'),
+                               train_frac=dc.get('train_frac', 0.85),
+                               seed=cfg['seed'],
+                               pc_balanced=(args.pc_balanced and args.task == 'pplcnt'),
+                               delta_baseline=delta_bl,
+                               room_holdout=(80 if args.split == 'room' else 0))
+    if delta_bl:
+        print('delta_baseline: 特征 = |窗 CSI − 空室基线|（已知空室先验，协议声明）')
+    tr, te = corpus.splits()
+    print(f'train {len(tr)} / test {len(te)} | classes {corpus.n_classes}')
+    n_workers = int(dc.get('num_workers', 4))
+    train_loader = DataLoader(V2WindowDataset(corpus, tr),
+                              batch_size=dc['batch_size'], shuffle=True,
+                              num_workers=n_workers,
+                              collate_fn=sionna_har_v2_collate)
+    test_loader = DataLoader(V2WindowDataset(corpus, te),
+                             batch_size=dc['batch_size'], shuffle=False,
+                             num_workers=n_workers,
+                             collate_fn=sionna_har_v2_collate)
+
+    # ---- pplcnt 类权重（类频反权、均值 1）
+    class_weights = None
+    if args.task == 'pplcnt':
+        tr_labels = corpus.labels()[tr]
+        cnt = np.bincount(tr_labels, minlength=corpus.n_classes).astype(np.float64)
+        w = len(tr) / (corpus.n_classes * np.maximum(cnt, 1))
+        class_weights = torch.as_tensor((w / w.mean()).astype(np.float32),
+                                        device=device)
+        print('pplcnt weighted-CE 类频反权（均值 1）:',
+              {n: round(float(x), 3) for n, x in zip(corpus.class_names,
+                                                     class_weights.cpu().numpy())})
+
+    # ---- 架构（HAR CSI 几何 from config；2500 场景 ckpt 部分迁移）
+    mcg = dict(cfg['model'])
+    scene_mode = mcg.get('scene_mode', 'pc')
+    if args.scene_mode is not None:
+        scene_mode = args.scene_mode
+        print(f'scene_mode overridden to {scene_mode}')
+    eval_scene_perm = (scene_mode == 'shuffled')   # shuffled = pc 本体 + eval 错配
+    build_mode = 'pc' if scene_mode == 'shuffled' else scene_mode
+    ckpt = None
+    if args.method in ('har_probe', 'har_finetune'):
+        assert args.pretrained, f'--pretrained required for {args.method}'
+        ckpt = torch.load(args.pretrained, map_location=device)
+        emb = ckpt.get('config', {}).get('model', {})
+        for k in ('dim', 'depth', 'num_heads', 'ffn_dim', 'dropout',
+                  'n_patches', 'geo_dropout'):
+            if k in emb:
+                mcg[k] = emb[k]
+        print(f"architecture from checkpoint ({args.pretrained}, epoch {ckpt.get('epoch')})")
+    _PROVIDER = PatchProvider(n_patches=int(mcg.get('n_patches', 64)),
+                              patch_size=int(mcg.get('patch_size', 32)))
+    hcg = cfg['har_csi']
+    encoder = PCSIJEPA(dim=int(mcg['dim']), depth=int(mcg['depth']),
+                       num_heads=int(mcg['num_heads']), ffn_dim=int(mcg['ffn_dim']),
+                       dropout=float(mcg.get('dropout', 0.0)),
+                       scene_mode=build_mode,
+                       n_scenarios=len(corpus.scenes),
+                       n_patches=int(mcg.get('n_patches', 64)),
+                       csi_channels=int(hcg['channels']),
+                       csi_time_steps=int(hcg['time_steps']),
+                       csi_patch_c=int(hcg['patch_c']),
+                       csi_patch_t=int(hcg['patch_t']),
+                       geo_dropout=float(mcg.get('geo_dropout', 0.0))).to(device)
+    n_transfer = n_skip = 0
+    if ckpt is not None:
+        own = encoder.state_dict()
+        src = ckpt['online_state']
+        skip = [k for k in src if k in own and own[k].shape != src[k].shape]
+        filtered = {k: v for k, v in src.items() if k not in skip}
+        missing, unexpected = encoder.load_state_dict(filtered, strict=False)
+        n_transfer, n_skip = len(filtered), len(skip)
+        print(f'partial transfer: {n_transfer} tensors transferred, '
+              f'{n_skip} skipped (shape mismatch = CSI tokenizer re-init): {skip}')
+        if unexpected:
+            print(f'[warn] unexpected keys: {unexpected[:3]}')
+    elif build_mode != 'none':
+        print(f'random-init encoder (scratch control), scene branch = {build_mode}')
+
+    # ---- channel_std 统计量（train 子样 + 磁盘缓存；陷阱 9）
+    if encoder.tokenizer.input_norm_mode == 'channel_std':
+        cache = os.path.join('..', 'data',
+                             f'sionna_har_v2_stats_{args.task}'
+                             f'{"_bal" if args.pc_balanced else ""}'
+                             f'{"_db" if delta_bl else ""}'
+                             f'{"_room" if args.split == "room" else ""}.npz')
+        mean, std = channel_stats(corpus, tr, device,
+                                  n_sub=int(dc.get('stats_subsample', 2000)),
+                                  cache=cache, seed=cfg['seed'])
+        encoder.tokenizer.set_input_stats(mean, std)
+
+    head = ClsHead(int(mcg['dim']), corpus.n_classes).to(device)
+    torch.manual_seed(cfg['seed'] + 100)
+    finetuning = args.method in ('har_finetune', 'har_scratch')
+    stage = cfg['finetune'] if finetuning else cfg['probe']
+    for p in encoder.parameters():
+        p.requires_grad_(finetuning)
+    if finetuning:
+        optimizer = torch.optim.AdamW(
+            [{'params': head.parameters(), 'lr': stage['head_lr']},
+             {'params': [p for p in encoder.parameters() if p.requires_grad],
+              'lr': stage['backbone_lr']}],
+            weight_decay=stage['weight_decay'])
+    else:
+        optimizer = torch.optim.AdamW(head.parameters(), lr=stage['lr'],
+                                      weight_decay=stage['weight_decay'])
+    epochs = stage['epochs']
+
+    for epoch in range(epochs):
+        encoder.train() if finetuning else encoder.eval()
+        head.train()
+        correct, total, ep_loss = 0, 0, 0.0
+        for i, batch in enumerate(tqdm(train_loader, desc=f'epoch {epoch + 1}')):
+            if args.limit_train_batches and i >= args.limit_train_batches:
+                break
+            csi = batch['csi'].to(device)
+            s_tokens = scene_tokens_for(encoder, _PROVIDER, corpus, batch, device)
+            z = encoder(csi, scene_tokens=s_tokens)
+            logits = head(z)
+            loss = F.cross_entropy(logits, batch['label'].to(device),
+                                   weight=class_weights)
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            ep_loss += loss.item()
+            correct += (logits.argmax(dim=1).cpu() == batch['label']).sum().item()
+            total += len(batch['label'])
+        print(f'Epoch:{epoch + 1}, train loss:{ep_loss / max(1, len(train_loader)):.4f}, '
+              f'train acc:{correct / max(1, total):.3f}')
+        if tb_writer is not None:
+            tb_writer.add_scalar('Loss/train', ep_loss / max(1, len(train_loader)),
+                                 epoch + 1)
+            tb_writer.add_scalar('Acc/train', correct / max(1, total), epoch + 1)
+
+    torch.save({'method': args.method, 'task': args.task, 'scene_mode': scene_mode,
+                'encoder_state': encoder.state_dict(),
+                'head_state': head.state_dict(), 'epoch': epochs},
+               os.path.join(run_dir, 'last.pth'))
+
+    # ---- 测试集（生产级 held-out；shuffled 在此施加批内场景错配）
+    saved = torch.load(os.path.join(run_dir, 'last.pth'), map_location=device)
+    encoder.load_state_dict(saved['encoder_state'])
+    head.load_state_dict(saved['head_state'])
+    preds, labels = evaluate(encoder, head, test_loader, device, _PROVIDER,
+                             corpus, eval_perm=eval_scene_perm)
+    acc = float((preds == labels).mean())
+    per_class = {}
+    for ci, name in enumerate(corpus.class_names):
+        m = labels == ci
+        per_class[name] = float((preds[m] == ci).mean()) if m.sum() else float('nan')
+    macro = float(np.nanmean(list(per_class.values())))
+    test_cnt = np.bincount(labels, minlength=corpus.n_classes)
+    majority = float(test_cnt.max() / len(labels))       # 恒猜多数类基线
+    cm = np.zeros((corpus.n_classes, corpus.n_classes), dtype=int)
+    for p_, l_ in zip(preds, labels):
+        cm[l_, p_] += 1
+    print(f'\n==== results ({args.method}, task={args.task}, '
+          f'scene_mode={scene_mode}{", eval-perm" if eval_scene_perm else ""}) ====')
+    print(f'  overall acc {acc:.3f} | macro acc {macro:.3f} | '
+          f'majority baseline {majority:.3f}')
+    for name, a in per_class.items():
+        print(f'  {name:28s} {a:.3f} (n={int(test_cnt[list(corpus.class_names).index(name)])})')
+    if tb_writer is not None:
+        tb_writer.add_scalar('Acc/test', acc, 0)
+        tb_writer.add_scalar('Acc/test_macro', macro, 0)
+        tb_writer.close()
+
+    out_path = args.save_json or os.path.join(run_dir, 'results.json')
+    with open(out_path, 'w') as f:
+        json.dump({'run_name': run_name, 'task': args.task, 'method': args.method,
+                   'pretrained': args.pretrained, 'head_arch': 'pool',
+                   'scene_mode': scene_mode, 'eval_scene_perm': eval_scene_perm,
+                   'split': args.split,
+                   'pc_balanced': bool(args.pc_balanced and args.task == 'pplcnt'),
+                   'delta_baseline': delta_bl,
+                   'transfer': {'tensors': n_transfer, 'skipped': n_skip},
+                   'n_train': len(tr), 'n_test': len(te),
+                   'accuracy': acc, 'macro_acc': macro,
+                   'majority_baseline': majority,
+                   'per_class_acc': per_class,
+                   'test_class_counts': {n: int(c) for n, c in
+                                         zip(corpus.class_names, test_cnt)},
+                   'confusion_matrix': cm.tolist(),
+                   'class_names': corpus.class_names}, f, indent=2)
+    print(f'saved: {out_path}')
+
+
+if __name__ == '__main__':
+    main()

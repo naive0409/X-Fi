@@ -1491,3 +1491,195 @@ CUDA_VISIBLE_DEVICES=1 conda run -n xfi --no-capture-output python har_sionna_ha
 ③ **反捷径闭合（ft 层）**：错配点云使 ft 从 0.623 塌到 0.362，且呈"**错配比没有更糟**"签名（0.362 < 0.569）——模型确实在读取点云的房间特异信息，且错误几何主动误导（房间→活动先验按设计近乎均匀，难以解释"有害先验"；"几何内容归一"解释自然涵盖此签名）。**③ 判定：ft 层条件化增益 +5.4pp 为真实内容读取**。
 **终局叙事（Phase HAR-SYN v1）**：v1 合成 HAR 语料上，2500 场景定位预训的价值在 ft+pc 口径兑现（红利 +7.7pp，room638 上为负、此处转正）；冻结 probe 跨域退化加重（−25pp）；**点云条件化的正价值存在但只在微调后显现（+5.4pp，反捷径闭合确认）**，冻结层条件化不复现（池化噪声机理：64 pc tokens 占 mean-pool 73% 权重）。
 **遗留口子（可选，不阻塞收笔）**：ft_onehot（房间 id 查表、无几何）可进一步区分"几何内容"vs"房间身份键控"；2×2 四角多 seed 压噪声（test=130，1 样本=0.77pp）。
+
+### 13.5 Phase HAR-SYN v2：三任务扩展（D75，2026-12-05，方案已批准并实施）
+
+**背景**：人工在生成机产出 v2 语料 `sionna_har_dataset_v2/`（README + SIONNA_PIPELINE §HAR2 为权威文档；本仓只读消费）。v2 修复 v1 全部三大缺陷（agent 实证）：① 人体几何世界系化——站位分层首次真实生效（strong 层扰动 |csi|/|基线| 2.1–2.9×，weak 层 ~1.0）；② 多人逐人扰动求和（v1 纯基线复刻——pplcnt 首次可学）；③ 散射定标修复（扰动典型 1–20%，环境基线主导能量预算；v1 人体项 100–600×）。三合一空室基线（漫散射主解/specular/LOS 差分）+ 增强解析模型（40 点 Fresnel 散射 + LOS 阻挡作用于真实直射径）。
+
+**命名约定（人工指示）**：`pplcnt`=people counting、`pplid`=people identification；`pc` 专指点云条件化。
+
+**数据实测（agent 扫描 + README）**：3096 生产（cycle 1512/sit 504/bend 252/fall 504/pplcnt 240/pi 84）→ **18,648 窗**（3s@100Hz，3s 窗 stride 0.5s；fall 事件对齐单窗、sit 相位拆分双标签）；csi.npz (T,**7**,128) c64（n_rx 全库恒 7）；窗口索引 18,648 行零重复。三任务口径：**har** 单人窗 16,968（10 类）；**pplcnt** 全窗（1/2/3/4 人 = 16968/560/560/560，91:3:3:3 不平衡）；**pplid** 单人窗（42 身份**各恰 404 窗**，生产级划分下 test 每身份恰 58 窗——天然完美均衡）。身份=缩放克隆（42 = 21 RL 体型 × 2 人体测量抽样）；增广 speed {0.8,1.0,1.25} + LOS 镜像 ~50/50。磁盘 14G；QC 仅地面坐 −0.09m 记录项 ×458。
+
+**设计决定（D75）**：
+- **一份生产级划分三任务共用**：全 3096 生产 85/15（seed 3407+17），分层键 = 单人生产 (标签组, 身份)（252 组合均匀，组由窗口标签集派生：fall 单窗/sit 双标签/其余单标签，pi 并入单人流）、pplcnt 生产按 n_persons → 实测划分 2640/456，test 每类覆盖（har 每类 84–371、pplcnt 84/类少数类、pplid 58/类）。落实 README §6 红线（窗口重叠 250/300 帧，按窗划分必泄漏）。
+- **通道与 v1 逐位同款（人工批注）**：切窗 [t0:t0+300]（全库窗口恰 300 帧零填充），幅度 |·| rx0+rx1 → (256,300) rx-major；har_csi patch (32,100) → grid (8,3)+64 pc tokens = 88；partial transfer 预期 324/15。
+- **pplcnt 不平衡处理**（人工问询后定案）：全窗 + **类频反权 CE**（权重均值 1，实测 0.043/1.319/1.319/1.319）+ results.json 三线报告（overall/macro/**恒猜"1 人"基线**）；少数类 test 精度天花板 84 窗/类（±1 样本=1.2pp，数据量上限，协议无关）挂账；`--pc-balanced` 生产级平衡子样（1 人窗 68/12 生产 → 2156 窗）留可选。
+- **channel_std**：train 窗固定 2000 窗子样（seed 3407+31），磁盘缓存 `../data/sionna_har_v2_stats_<task>.npz` 跨 run 复用（冒烟已预建三任务缓存）。
+- **reader**：LRU 生产缓存（64 生产/worker）；房间 env_pc 按 room 级（布局实例共享几何已实证）；400 间 env_pc 已导出（251 v1 覆盖 + 149 v2 新增，146M）。
+- **epoch 预算**：数据 ×20，probe/ft 100→20（总步数 ~4× v1）；mirror 口径不变。
+
+**新增文件**：`csi_jepa/sionna_har_v2_data.py`（SionnaHarV2Corpus/V2WindowDataset/collate）、`sionna_har_v2_downstream.py`（--task {har,pplcnt,pplid}）、`configs/sionna_har_v2.yaml`、export_har_env_pc.py `--v2` 旗标。**冒烟记录**：三任务 reader 断言 + probe/scratch/ft × none/pc/shuffled + pplcnt 平衡开关全链路通过；transfer 实测 none 挡 329/10、pc 挡 324/15（与 v1 逐位同款）；冒烟产物已清理。
+
+### 13.6 v2 实验矩阵（3 任务 × 8 挡 = 24 条；判断轴预注册同 D74）
+
+| 挡 | 回答 |
+|:--|:--|
+| ① 预训红利 = probe_pc−scratch_pc、ft_pc−scratch_pc | 2500 场景定位预训在 v2 三任务的迁移 |
+| ② 条件化增益 = pc−none（scratch/probe/ft 三挡；pplcnt 以 macro 计） | 点云条件化价值（v1 仅 ft 挡 +5.4pp；v2 环境信号不再被人造人体项淹没——更干净检验） |
+| ③ 反捷径 = shuffled ≪ pc | 点云内容读取（probe+ft 双层） |
+
+任务判读点：pplcnt 少数类 84 窗/类精度上限；pplid sim-to-real 最弱（身份=缩放克隆）；v2 无接收机前端建模（人工决定暂不建模）。
+
+**命令手册**（XRF55_HAR/ 下；先 nvidia-smi 挑卡；单卡串行本任务 8 条 ≈ 5.5h）：
+
+```bash
+PS=pc_checkpoints/PC_pc_sionna/last.pth
+# 卡 0：HAR 8 条
+for M in "har_probe pc" "har_probe none" "har_probe shuffled" "har_finetune pc" "har_finetune none" "har_finetune shuffled" "har_scratch pc" "har_scratch none"; do set -- $M; SM=$2; [ "$2" = shuffled ] && SM=shuffled; CUDA_VISIBLE_DEVICES=0 conda run -n xfi --no-capture-output python sionna_har_v2_downstream.py --task har --method $1 --pretrained $PS --scene-mode $SM --run-name V2HAR_$(echo $1 | sed s/har_//)_$2; done
+# 卡 1：PPLCNT 8 条（同式样，--task pplcnt，run 前缀 V2PPLCNT；scratch 免 --pretrained）
+# 卡 2：PPLID 8 条（同式样，--task pplid，run 前缀 V2PPLID）
+```
+（scratch 条目不带 --pretrained；probe_shuffled 标可选。逐条展开版见 §13.6b。）
+
+### 13.6b 逐条命令（scratch 无 --pretrained）
+
+```bash
+PS=pc_checkpoints/PC_pc_sionna/last.pth
+B="conda run -n xfi --no-capture-output python sionna_har_v2_downstream.py"
+# --- 任务循环替换 TASK/RUNPRF/TAG ---
+# 卡 0 HAR：
+CUDA_VISIBLE_DEVICES=0 $B --task har --method har_probe --pretrained $PS --scene-mode pc --run-name V2HAR_probe_pc
+CUDA_VISIBLE_DEVICES=0 $B --task har --method har_probe --pretrained $PS --scene-mode none --run-name V2HAR_probe_none
+CUDA_VISIBLE_DEVICES=0 $B --task har --method har_probe --pretrained $PS --scene-mode shuffled --run-name V2HAR_probe_shuffled
+CUDA_VISIBLE_DEVICES=0 $B --task har --method har_finetune --pretrained $PS --scene-mode pc --run-name V2HAR_ft_pc
+CUDA_VISIBLE_DEVICES=0 $B --task har --method har_finetune --pretrained $PS --scene-mode none --run-name V2HAR_ft_none
+CUDA_VISIBLE_DEVICES=0 $B --task har --method har_finetune --pretrained $PS --scene-mode shuffled --run-name V2HAR_ft_shuffled
+CUDA_VISIBLE_DEVICES=0 $B --task har --method har_scratch --scene-mode pc --run-name V2HAR_scratch_pc
+CUDA_VISIBLE_DEVICES=0 $B --task har --method har_scratch --scene-mode none --run-name V2HAR_scratch_none
+# 卡 1 PPLCNT：--task pplcnt，前缀 V2PPLCNT（8 条同式样）
+# 卡 2 PPLID：--task pplid，前缀 V2PPLID（8 条同式样）
+```
+
+### 13.7 v2 结果（待人工运行后填）
+
+| task | probe_pc | probe_none | probe_shuffled | ft_pc | ft_none | ft_shuffled | scratch_pc | scratch_none |
+|:--|:--|:--|:--|:--|:--|:--|:--|:--|
+| har | 0.157 | 0.143 | 0.149 | 0.162 | **0.302** | 0.126 | 0.126 | 0.139 |
+| pplcnt overall | 0.086 | 0.253 | 0.107 | 0.638 | 0.439 | 0.693 | 0.129 | 0.183 |
+| pplcnt macro | 0.277 | 0.337 | 0.297 | 0.239 | **0.411** | 0.223 | **0.363** | 0.312 |
+| pplid | 0.038 | 0.034 | 0.033 | 0.027 | 0.029 | 0.023 | 0.033 | 0.021 |
+
+（majority 基线：har 0.152 / pplcnt 0.906 / pplid 0.024；pplcnt 判读以 macro 为主。）
+
+**诊断（TB 训练曲线，排除管线故障）**：V2HAR_ft_none train acc 0.137→**0.732**（loss 2.25→0.74）而 test 0.302；V2PPLID_ft_pc train **0.508** 而 test 0.027（chance）——管线可正常拟合训练窗，**问题是跨生产泛化**，不是数据/训练故障。
+
+**三轴判读（D75）**：
+① **预训红利：三任务全线为负或无**。har probe_pc 0.157 < scratch_pc 0.126?（+3.1pp，噪声级）；har ft_pc 0.162 ≪ ft_none 0.302；pplcnt ft macro 0.239/0.411；pplid 全线 chance——与 v1（ft+pc +7.7pp）完全反转。
+② **条件化增益：不存在或为负**。har ft 挡 pc−none = **−14.0pp**（v1 +5.4pp、room638 +4.2pp 的符号翻转）；pplcnt ft macro pc−none = **−17.2pp**；probe 层三挡无差异且 shuffled≈pc（har 0.149/0.157）——冻结层无内容读取。pplcnt ft_shuffled overall 0.693 **>** ft_pc 0.638：错配点云竟更好，点云分支在 ft 期是过拟合噪声源而非信息源。
+③ **反捷径**：shuffle 无坍缩（处处 ≈ 或 > pc）——pc 支路内容未被读取。
+**任务级**：pplcnt 少数类塌缩（ft_pc 每类 4–14%，加权 CE 未防住 ft 期多数类回塌）；pplid 全线 chance——身份=体型±8% 抖动+步态尺度，经"2/7 RX × 1–8% 扰动"不可辨识，README §10.3 预警在库内即兑现。
+
+**更正（2026-12-06，人工质询"2500 预训是否从未带来收益"后盘面复核）**：上文"预训红利三任务全线为负或无"**不准确**——漏算了 none 挡：v2 raw **ft_none−scratch_none = har +16.3pp（0.302 vs 0.139）/ pplcnt macro +9.9pp（0.411 vs 0.312）**，为正且不小。修正后 v2 raw 红利口径：probe 挡 ≈0/微负、**ft_none 挡 +16.3/+9.9 正**、ft_pc 挡 +3.6/−12.4（pc 条件化预训在 pplcnt 上反而低于 pc-scratch——原始域 pc 分支 ft 期过拟合）。此前判读聚焦 probe 与 ft_pc 对而漏看 ft_none 对，如实更正。
+**根因定语（与 v1 对照）**：v1 高分（scratch 0.646）建立在**非物理人体项主导**（基线的 100–600×）之上；v2 物理校准（扰动 1–8%）暴露当前协议（mean-pool 头 + 24 patch tokens + channel_std）**读不出微扰信号**——train 0.73/test 0.30 的鸿沟说明模型在记忆生产特异签名（房间×站位×速度×镜像×clip 变体的组合指纹），而非活动/人数/身份的物理特征。**这是信号可学习性瓶颈，不是"点云条件化无用"的证据**——条件化问题被卡在它上游。
+**下一步候选（按性价比）**：a) **去基线特征**（Δcsi = 窗 − 空室基线（数据集自带 baselines/））——把 1–8% 扰动升为主信号，协议需声明"已知空室"先验；b) 通道映射消差（7RX 全用 896 / rx0-only 128 / 挑链路最近 RX）；c) 时序保真（patch_t 100→30 → 80 CSI tokens，减少帧均值化抹掉微扰动态）；d) pplcnt 少数类塌缩专析。
+
+### 13.8 v2 信号可读性探针轮：去基线 × 时序保真（a+c，2026-12-06，人工批准）
+
+**动机（D75 判读的直接后续）**：v2 物理校准暴露当前协议读不出 1–8% 微扰（train 0.73/test 0.30 跨生产鸿沟）；条件化问题被上游信号瓶颈卡住。本轮把信号显式化再回到条件化：
+- **a) Δcsi 特征**：`|窗 CSI − 空室基线|`（baselines/room<r>_L<l>.npz['csi']，含漫散射口径，同 (room,layout) 逐窗相减）。**协议声明：等价"已知空室"先验**——基线是数据集自带字段，室内路由器场景合理（部署时厂商可预采集空室图）。实测量级：静态基线移除后逐帧相对动态 **0.026 → 0.523（20×）**，扰动成为信号主体（典型窗 |Δcsi| 比原 |csi| 小 30×；近零基线房间 Δ≈原样，无害）。
+- **c) patch_t 100→30**（0.3s/token）：CSI tokens 24→80（grid (8,10)），减帧均值化对微扰动态的抹除。
+- 实现：reader/downstream `delta_baseline` 开关（`--delta-baseline` 或 config `data.delta_baseline`），stats 缓存加 `_db` 后缀；新 config `configs/sionna_har_v2_db.yaml`。冒烟通过（transfer 324/15 同款、Δ stats 缓存已建 `sionna_har_v2_stats_har_db.npz`）。
+
+**命令手册**（先跑 har+pplcnt 探针；pplcnt 看 macro；scratch 为可学性下界）：
+
+```bash
+PS=pc_checkpoints/PC_pc_sionna/last.pth
+# 卡 0：HAR（5 条）
+CUDA_VISIBLE_DEVICES=0 conda run -n xfi --no-capture-output python sionna_har_v2_downstream.py --config configs/sionna_har_v2_db.yaml --task har --method har_probe    --pretrained $PS --scene-mode pc   --run-name V2DBHAR_probe_pc
+CUDA_VISIBLE_DEVICES=0 conda run -n xfi --no-capture-output python sionna_har_v2_downstream.py --config configs/sionna_har_v2_db.yaml --task har --method har_probe    --pretrained $PS --scene-mode none --run-name V2DBHAR_probe_none
+CUDA_VISIBLE_DEVICES=0 conda run -n xfi --no-capture-output python sionna_har_v2_downstream.py --config configs/sionna_har_v2_db.yaml --task har --method har_finetune --pretrained $PS --scene-mode pc   --run-name V2DBHAR_ft_pc
+CUDA_VISIBLE_DEVICES=0 conda run -n xfi --no-capture-output python sionna_har_v2_downstream.py --config configs/sionna_har_v2_db.yaml --task har --method har_finetune --pretrained $PS --scene-mode none --run-name V2DBHAR_ft_none
+CUDA_VISIBLE_DEVICES=0 conda run -n xfi --no-capture-output python sionna_har_v2_downstream.py --config configs/sionna_har_v2_db.yaml --task har --method har_scratch --scene-mode none --run-name V2DBHAR_scratch_none
+# 卡 1：PPLCNT（5 条，--task pplcnt、前缀 V2PPLCNT）
+```
+（tokens 88→144，probe ~40min / ft·scratch ~2h；单卡 5 条 ≈ 5.5h。）
+
+**判读标准（预注册）**：Δ 特征若有效，scratch_none / ft_none 应显著超过 D75 同挡（har 0.139/0.302、pplcnt macro 0.312/0.411）——超过 = 信号可读性瓶颈确认且部分解除，条件化矩阵值得在 Δ 域重跑；未超过 = 协议仍读不出（转 b/d：通道映射消差 / 时序头重设计）。
+
+**结果（2026-12-06，人工执行 10 条；majority 基线 har 0.152 / pplcnt 0.906，pplcnt 看 macro）**：
+
+| task | probe_pc | probe_none | ft_pc | ft_none | scratch_none |
+|:--|:--|:--|:--|:--|:--|
+| har | 0.283 | 0.279 | 0.563 | **0.592** | **0.589** |
+| pplcnt overall | 0.590 | 0.588 | 0.889 | 0.893 | 0.890 |
+| pplcnt macro | 0.352 | 0.369 | **0.469** | 0.424 | **0.450** |
+
+**判读（预注册兑现）**：
+① **信号可读性瓶颈确认且大幅解除（a+c 判定：通过）**——scratch_none har 0.139→**0.589（+45.0pp）**、pplcnt macro 0.312→**0.450（+13.8pp）**；ft_none har 0.302→**0.592（+29.0pp）**。训练曲线同时康复：scratch train 0.352（原始特征 20ep 不收敛）→ **0.873**。v1 式高分在物理校准语料上被 Δ 特征找回来了。
+② **条件化轴（次级观察，本轮未预注册主判）**：pplcnt ft 挡 macro pc−none = **+4.5pp**（0.469 vs 0.424；每类看 4p +17pp/3p +4pp/2p −2pp，主导项 4p 的 84 窗 σ≈5.5pp → ~1.4σ 边缘级）——**v2 域首个正条件化信号**；har ft 挡 **−2.9pp**（n=2436 σ≈1pp，显著小幅为负）；probe 层两任务 pc≈none——冻结层零样本条件化在第三语料仍不存在。
+③ **预训红利未闭合**：ft_none 0.592 ≈ scratch_none 0.589（+0.3pp≈0；本轮缺 scratch_pc，ft_pc−scratch_pc 无法计算）。
+**机理注意（Δ 与 pc 的信息冗余）**：Δ 特征已经把静态房间签名从 CSI 里减掉——它本身内嵌了"房间条件化"的一部分；Δ 域测 pc 条件化增益是在检验"残余几何信息"，比原始域更严苛。har ft −2.9pp 与此自洽（条件化部分冗余）。
+**每类明细**：har ft_none jog 0.70/stand_idle 0.87 强、sit_down 0.28/fall 0.33 弱（过渡/单发类仍有难度）；pplcnt ft_pc 的增益几乎全在 4p（0.46 vs 0.29）。
+**收口缺口（4 条即可闭合）**：scratch_pc ×2（预训红利轴）+ ft_shuffled ×2（pplcnt +4.5pp 是否几何内容；har −2.9pp 是否冗余效应复现）——闭合后再决定 Δ 域全矩阵或转 d（时序头重设计）。
+
+**收口结果（2026-12-06，人工补跑 4 条）**：
+- **预训红利轴闭合：无红利**。har ft_pc 0.563 vs scratch_pc 0.569（**−0.6pp**）；pplcnt ft_pc macro 0.469 vs scratch_pc 0.442（+2.7pp，噪声级）。
+- **反捷径轴闭合：未过**。har ft_shuffled 0.553 ≈ ft_pc 0.563（−1.0pp，无坍缩）→ pc 内容未被读取，−2.9pp 的 pc−none 负值 = 冗余/噪声拖累；pplcnt ft_shuffled macro 0.448，落在 ft_pc 0.469 与 ft_none 0.424 之间（错配回落一半，~1σ）→ **+4.5pp 增益性质不定（弱几何内容或噪声），不足以宣称**。
+**Δ 域三轴终判**：① 信号可读性瓶颈解除（a+c 主成果，稳固）；② 预训红利 = 0（两任务一致）；③ 条件化 = har 负、pplcnt 边缘未过严判——**条件化正价值未能在自合成语料稳定复现**（v2 域最强证据仍只有边缘级 pplcnt ft 信号）。
+**跨语料条件化证据总账（Phase PC+HAR-SYN 收束）**：room638（真实单房间）probe +12.6pp/ft +4.2pp 双正 = 最强证据；v1（非物理扰动）ft +5.4pp 过反捷径；v2 raw 全负；v2 Δ 边缘。**唯一稳定模式：条件化价值只在"模型 otherwise 不知道环境"的冻结/跨域口径出现，且从未在物理校准的合成域被严判确认。**
+**下一步方向（条件化研究的前移）**：当前生产级划分 train/test 房间高度重叠（785 实例 ≈3.9 生产/实例）——"知道房间"部分可背。条件化假设的真正检验是**留房划分（loso-room）**：留出 ~80 间全新房间做 test，模型必须泛化到未见环境——pc 条件化若有效，应在此处兑现（Δ/raw 双域对照）。这是比 Δ 域全矩阵更直接命中研究问题的实验。
+
+### 13.9 loso-room：未见房间泛化口径（条件化假设的正检验，2026-12-06 人工批准）
+
+**动机（人工批注）**："检验点云能不能帮助模型在未见过的房间上提升性能"。生产级划分下 train/test 房间高度重叠（785 实例 ≈3.9 生产/实例），"知道房间"部分可背——条件化增益被稀释。条件化假设的真正检验 = 留出全新房间：**80/400 间留出做 test**（seed 3407+41；实测 har test 3575 窗每类 103–455、pplcnt test 3932 窗少数类 84–147，房间交集 0）。实现 = corpus `room_holdout` + 下游 `--split room`，stats 缓存加 `_room` 后缀。
+**预训基座决策（人工问询后定）**：**保留 PC_pc_sionna**——此前"红利 = 0"均产生于训练房间覆盖 test 房间的划分（场景支路与训练房间冗余）；loso-room 是预训跨房间泛化价值首次可被检验的口径。probe 挡保留于 Δ 域（room638 唯一大正效应是 probe 口径；零样本未见房间 = 其胜出口径），raw 域不跑。
+**矩阵**：Round A = Δ 域（har/pplcnt × probe_pc/none + ft_pc/none + scratch_pc/none，12 条）；Round B = raw 域 ft/scratch 4 挡（8 条，A 出结果后跑）。判断轴：① pc−none（ft 口径 = 未见房间条件化检验；probe 口径 = 零样本）② ft_pc−scratch_pc（预训×loso 交互）③ 与 D75 生产级划分对照（条件化增益是否被房间重叠稀释）。
+
+**命令手册（Round A，先 nvidia-smi 挑卡）**：
+
+```bash
+PS=pc_checkpoints/PC_pc_sionna/last.pth
+C="conda run -n xfi --no-capture-output python sionna_har_v2_downstream.py --config configs/sionna_har_v2_db.yaml --split room"
+# 卡 0 HAR（6 条）：
+CUDA_VISIBLE_DEVICES=0 $C --task har --method har_probe    --pretrained $PS --scene-mode pc   --run-name V2RHAR_probe_pc
+CUDA_VISIBLE_DEVICES=0 $C --task har --method har_probe    --pretrained $PS --scene-mode none --run-name V2RHAR_probe_none
+CUDA_VISIBLE_DEVICES=0 $C --task har --method har_finetune --pretrained $PS --scene-mode pc   --run-name V2RHAR_ft_pc
+CUDA_VISIBLE_DEVICES=0 $C --task har --method har_finetune --pretrained $PS --scene-mode none --run-name V2RHAR_ft_none
+CUDA_VISIBLE_DEVICES=0 $C --task har --method har_scratch --scene-mode pc   --run-name V2RHAR_scratch_pc
+CUDA_VISIBLE_DEVICES=0 $C --task har --method har_scratch --scene-mode none --run-name V2RHAR_scratch_none
+# 卡 1 PPLCNT（6 条，--task pplcnt、前缀 V2RPPLCNT）
+```
+
+**结果（2026-12-07，人工执行 12 条）**：
+
+| task | probe pc/none | ft pc/none | scratch pc/none | majority |
+|:--|:--|:--|:--|:--|
+| har | 0.299 / 0.294 | 0.577 / 0.591 | 0.584 / 0.594 | 0.127 |
+| pplcnt overall | 0.556 / 0.557 | 0.857 / 0.902 | 0.845 / 0.853 | 0.909 |
+| pplcnt macro | 0.340 / 0.336 | 0.478 / 0.467 | 0.496 / 0.491 | — |
+
+**判读（预注册兑现）**：
+① **未见房间条件化 = 零到负（全口径）**：har ft pc−none = **−1.4pp**、probe +0.6pp（噪声）；pplcnt ft overall −4.5pp / macro +1.1pp（每类：4p +7pp 但 1p −5pp）。**"房间重叠稀释条件化"假设被证伪**——留房后条件化依旧不兑现。
+② **预训×loso 交互 = 0**：ft_pc−scratch_pc har −0.7pp / pplcnt macro −1.8pp（scratch macro 反超 ft）；ft_none−scratch_none ≈ −0.3pp。2500 场景预训在 loso 口径下同样无红利——其场景支路的跨房间价值未兑现。
+③ **意外发现（重要）**：loso 的 ft_none 与生产级划分几乎逐位持平（har 0.591 vs 0.592、pplcnt overall 0.902 vs 0.893）——**Δ 特征 + 本协议下"未见房间"几乎零泛化代价，房间是可交换量**。模型根本不依赖房间身份，这同时解释了 pc 条件化为何处处为零：**任务标签（活动/人数）经 Δ 显式化后与房间几何解耦，环境信息对这些目标无增量信息**。
+**v2 条件化调查收官**：raw（瓶颈）/ Δ（prod + loso，probe/ft/scratch 全口径）× 三任务，pc 条件化无一处过严判——合成域内条件化研究可以收束：**在"人体扰动已显式化、房间可交换"的物理校准域，环境点云对这些感知目标不提供可测增益**。条件化正价值的全部证据仍集中于 room638（真实、单房间、冻结 probe +12.6pp，test=48 小样本——其稳健性成为整个条件化叙事的最后一根支柱，值得多 seed 复验）。
+
+### 13.10 收尾线 A/B：room638 多 seed 复验 + raw 域 loso（2026-12-07，人工执行）
+
+**A. room638 多 seed（18 类 all 域 probe，3408/3409/3410 × pc/none）**：
+- 逐 seed Δ：3408 +0.0pp / 3409 +0.0pp / 3410 +1.8pp；**3-seed 均值 pc 0.349±0.022 vs none 0.343±0.024，Δ = +0.6pp**。
+- **all 域支柱倒塌**：单 seed 的条件化正信号在该口径下不复存在。注意口径细节：18 类 all 域的历史值本就只有 +2.1pp（D71 B 域 +2.1pp）；+12.7pp 出自 **C 域（双人 9 类，test=47）单 seed**（0.553 vs 0.426）——该支柱的精确复验待做（`--domain C --violence include` × 2 seed × pc/none，4 条）。
+**B. raw 域 loso（最后一块合成拼图）**：
+- har ft_pc **0.125** vs ft_none **0.288**（**−16.3pp**，pc 大幅拖累）；scratch_pc 0.189 > scratch_none 0.104。
+- pplcnt ft_pc overall 0.636 vs ft_none 0.392（+24.4pp）但 macro 仅 0.322 vs 0.286（+3.6pp——pc 把预测推向多数类）；scratch_pc overall 0.062 异常（训练发散，弃读）。
+- **raw+loso 不能拯救条件化**：无一处干净的 pc 增益；ft_none 未见房间（har 0.288）与生产级（0.302）基本持平——房间可交换性在 raw 域同样成立。
+**合成域调查（v2）终局**：raw/Δ × prod/loso × probe/ft/scratch × har/pplcnt/pplid 全口径，pc 条件化零正结果（本轮 B 的表观 overall 增益经 macro 解剖为多数类偏移，且 scratch 发散）。**整条点云条件化研究线的正面证据收敛为一个待复验点：room638 C 域单 seed +12.7pp。**
+
+### 13.11 终审：最后一根支柱的复验与整线收束（2026-12-07）
+
+**C 域精确复验（含历史考古）**：历史 +12.7pp 出自 **13 类纪元的 C 域 6 类**（approach/leave/handshake/highfive/pointleft/pointright，n_train 259 / **n_test 47**，单 seed 3407，0.553 vs 0.426）。当前协议（18 类合并后 9 类，n_test 82）三 seed：
+| seed | pc | none | Δ |
+|:--|:--|:--|:--|
+| 3407（本轮补跑） | 0.390 | 0.354 | +3.6pp |
+| 3408 | 0.402 | 0.390 | +1.2pp |
+| 3409 | 0.366 | 0.390 | **−2.4pp** |
+| **均值** | 0.386 | 0.378 | **+0.8pp（波动 −2.4~+3.6）** |
+**支柱倒塌定案**：+12.7pp 是"最小 test 集（47）× 单 seed × 旧 6 类纪元"的联合伪影；当前协议下 Δ 均值 +0.8pp、跨 seed 摆动 −2.4~+3.6pp——与零不可区分。
+
+**整线终审（Phase B → Phase PC → room638 → HAR-SYN v1/v2）**：
+- **条件化（环境点云进 encoder）**：seed 控制后全线无稳健增益——room638 多 seed 归零（本节）、v1 正信号属非物理语料+单 seed、v2 全口径零负（§13.7–13.10）。"3D 环境信息帮助 CSI 感知"作为 encoder 条件化机制**在现有全部实验口径下不成立**。
+- **存活的稳健结论**（本线的真实产出）：
+  1. **Δ 特征（去基线）协议**：物理校准合成 CSI 的信号可读性解锁（har 0.589 / pplcnt overall 0.90，未见房间口径）——信号工程的有效性样本；
+  2. **房间可交换性**：未见房间零泛化代价（Δ 与 raw 双域确认）——环境信息对该任务族无增量信息的强证据；
+  3. **评测纪律**：单 seed + 小 test 的正结果全部被证伪（+12.7pp → +0.8pp）——本线最大方法论教训；
+  4. 环境信息的有效注入通道是**数据生成侧**（环境感知的合成语料本身），而非运行时 encoder 条件化——v2 语料即是证明。

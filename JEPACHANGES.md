@@ -201,3 +201,25 @@ PROJECT_LOG §12.4（预注册）。
 | `configs/pc_jepa_pcrich{,_preblock}.yaml` | pc+rich 全量重训两版（post_block 泄露混淆版 D66 / pre_block 干净版 D70supp——后者待重训） |
 
 **结果记分（D65–D73，详见 PROJECT_LOG）**：P2 三层判别验证（训练期 onehot 反超=泄露混淆；方差分解语料可行 63.6–95%；迁移探针 pc 0.931<1<onehot 1.048=首个判别性正证据）→ pc+rich 重训三轴均无变化（D66）→ room638 HAR 首轮 13 类（probe pc 0.432 > none 0.305 +12.7pp，none 动态类全零）→ 任务口径修正（D72：18 类合并暴力，全部 1108 样本）→ 18 类矩阵八条（D73）：条件化 +13.8pp(probe)/+9.0pp(ft)、成色门 pc>onehot +9.6pp、self-ft 0.449 > scratch 0.413、跨家族 self>sionna_pc +4.2~5.4pp。遗留：pre_block 干净版重训待执行（~4-6h）；bend/jump 全口径垫底建议目检波形。
+
+### 13d. Phase HAR-SYN：sionna_har 合成语料 HAR 下游（D74，2026-12-05，commit 664e137 补记）
+
+| 文件 | 职责 |
+|:--|:--|
+| `export_har_env_pc.py` | v1 HAR 区 251 间房间 env_pc 批量导出（import sionna_gen.pointcloud_exporter 只复用零修改；面积加权 40960→FPS 2048、不含房顶、seed 与量产同约定） |
+| `csi_jepa/sionna_har_data.py` | SionnaHarCorpus/Dataset/collate——任务区 seq<840（10 类×84 均衡），幅度 (256,300) rx-major、267 帧均值填充、分层 85/15 |
+| `har_sionna_har_downstream.py` + `configs/har_sionna_har.yaml` | har_probe/ft/scratch × scene-mode {pc,none,onehot,shuffled}（fp 脚本同款控制轴）；partial transfer 324/15 |
+| `PROJECT_LOG.md` §13.1–13.4 | 数据实测（v1 三区边界/多人基线复刻/幅度失衡三缺陷）+ 7 条 2×2 结果：预训红利仅 ft+pc +7.7pp；条件化 +5.4pp 经 ft_shuffled 反捷径闭合（错配塌缩 −26.2pp） |
+
+### 13e. Phase HAR-SYN v2：三任务下游 + Δ 特征 + loso-room + 条件化终审（D75，2026-12-05/07）
+
+| 文件 | 职责 |
+|:--|:--|
+| `export_har_env_pc.py`（增补） | `--v2` 旗标：收集 v2 窗口索引 400 房间补导 149 间（幂等，共 400/146M） |
+| `csi_jepa/sionna_har_v2_data.py` | SionnaHarV2Corpus/V2WindowDataset——窗口索引去重 18,648、**生产级划分（prod 分层 85/15 / loso-room 留房 80）三任务共用**、har(10)/pplcnt(4)/pplid(42) 三任务标签、LRU 生产缓存、`delta_baseline`（Δcsi=窗−空室基线，已知空室先验如实声明） |
+| `sionna_har_v2_downstream.py` | `--task {har,pplcnt,pplid}` × `--scene-mode` × `--method` × `--split {prod,room}`；pplcnt 类频反权 CE + macro/majority 基线三线报告；`--pc-balanced` 生产级平衡子样开关 |
+| `configs/sionna_har_v2.yaml` / `configs/sionna_har_v2_db.yaml` | 基线（epochs 20、patch 32×100）与 Δ 特征版（patch_t 30→80 CSI tokens + delta_baseline） |
+| `har_room638_downstream.py`（增补） | `--seed`（多 seed 复验：覆盖划分+头初始化）与 `--scene-mode {pc,none,onehot}`（CLI 覆盖 cfg） |
+| `PROJECT_LOG.md` §13.5–13.11 | 24 条三任务矩阵（raw 全口径零负：单 seed 伪影线）→ **Δ 特征解锁**（scratch 0.139→0.589）→ loso-room（房间可交换、条件化仍零）→ **多 seed 终审：room638 +12.7pp 塌为 +0.8pp**——整线条件化无稳健增益；Δ 协议/房间可交换性/评测纪律为存活结论 |
+
+命名约定（人工指示）：`pplcnt`=people counting、`pplid`=people identification，`pc` 专指点云条件化。

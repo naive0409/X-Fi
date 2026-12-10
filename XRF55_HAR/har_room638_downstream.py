@@ -100,10 +100,18 @@ def main():
     parser.add_argument('--limit-train-batches', type=int, default=0)
     parser.add_argument('--run-name', type=str, default=None)
     parser.add_argument('--save-json', type=str, default=None)
+    parser.add_argument('--seed', type=int, default=None,
+                        help='覆盖 cfg.seed（多 seed 稳健性复验用；改变划分+头初始化）')
+    parser.add_argument('--scene-mode', type=str, default=None,
+                        choices=['pc', 'none', 'onehot'],
+                        help='覆盖 cfg.model.scene_mode（多 seed 复验 pc/none 对照用）')
     args = parser.parse_args()
 
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
+    if args.seed is not None:
+        cfg['seed'] = int(args.seed)
+        print(f'seed overridden to {args.seed}')
     if args.epochs is not None:
         cfg['probe']['epochs'] = args.epochs
         cfg['finetune']['epochs'] = args.epochs
@@ -152,6 +160,9 @@ def main():
 
     # ---- 架构（HAR CSI 几何 from config；sionna ckpt 部分迁移）
     mcg = dict(cfg['model'])
+    if args.scene_mode is not None:
+        mcg['scene_mode'] = args.scene_mode
+        print(f'scene_mode overridden to {args.scene_mode}')
     ckpt = None
     if args.method in ('har_probe', 'har_finetune'):
         assert args.pretrained, f'--pretrained required for {args.method}'

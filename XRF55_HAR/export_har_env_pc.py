@@ -23,13 +23,14 @@ ROOT = os.path.dirname(REPO)                                 # 仓库根
 sys.path.insert(0, ROOT)                                     # sionna_gen 可导入
 
 DATASET = os.path.join(ROOT, 'sionna_har_dataset', 'sequences')
+DATASET_V2 = os.path.join(ROOT, 'sionna_har_dataset_v2')
 SCENE_LIB = os.path.join(ROOT, 'sionna_dataset', 'scenes')
 OUT_DIR = os.path.join(ROOT, 'data', 'har_env_pc')
-HAR_ZONE_SEQS = 840                    # HAR 任务区边界（实测口径，PROJECT_LOG D74）
+HAR_ZONE_SEQS = 840                    # v1 HAR 任务区边界（实测口径，PROJECT_LOG D74）
 
 
 def har_rooms():
-    "HAR 区 840 序列涉及的房间 id（排序去重）。"
+    "v1 HAR 区 840 序列涉及的房间 id（排序去重）。"
     rooms = set()
     for d in sorted(glob.glob(os.path.join(DATASET, 'seq_*')))[:HAR_ZONE_SEQS]:
         with open(os.path.join(d, 'meta.json')) as f:
@@ -37,8 +38,20 @@ def har_rooms():
     return sorted(rooms)
 
 
+def v2_rooms():
+    "v2 窗口索引涉及的房间 id（400 间；布局实例共享几何，room 级点云通用）。"
+    rooms = set()
+    for f in glob.glob(os.path.join(DATASET_V2, 'windows', '*.jsonl')):
+        with open(f) as fh:
+            for line in fh:
+                rooms.add(int(json.loads(line)['room']))
+    return sorted(rooms)
+
+
 def main():
-    ap = argparse.ArgumentParser('sionna_har HAR 区房间 env_pc 导出')
+    ap = argparse.ArgumentParser('sionna_har v1/v2 涉及房间 env_pc 导出')
+    ap.add_argument('--v2', action='store_true',
+                    help='收集 sionna_har_dataset_v2 窗口索引的房间（缺省 = v1 HAR 区）')
     ap.add_argument('--limit', type=int, default=0, help='只导前 N 间（冒烟）')
     ap.add_argument('--start', type=int, default=0, help='房间列表起点（分片并行用）')
     ap.add_argument('--num', type=int, default=0, help='本片处理间数（0=到末尾）')
@@ -49,12 +62,13 @@ def main():
     from sionna_gen.pointcloud_exporter import export_env_pc
     cfg = GenConfig()          # 默认 40960/2048/不含房顶/seed_base 3407（量产同款）
 
-    rooms = har_rooms()
+    rooms_all = v2_rooms() if args.v2 else har_rooms()
+    rooms = rooms_all
     if args.limit:
         rooms = rooms[:args.limit]
     rooms = rooms[args.start: args.start + args.num if args.num else None]
     os.makedirs(OUT_DIR, exist_ok=True)
-    print(f'HAR 区涉及房间 {len(har_rooms())} 间，本次处理 {len(rooms)} 间 -> {OUT_DIR}')
+    print(f'房间清单共 {len(rooms_all)} 间，本次处理 {len(rooms)} 间 -> {OUT_DIR}')
     n_done = n_skip = 0
     for rid in rooms:
         out_path = os.path.join(OUT_DIR, f'scene_{rid}.npz')

@@ -1,0 +1,40 @@
+seed: 3407
+data:
+  seq_dir: ../sionna_har_dataset_v2/productions
+  win_dir: ../sionna_har_dataset_v2/windows
+  env_dir: ../data/har_env_pc
+  train_frac: 0.85             # 生产级划分（三任务共用 test 生产集；README §6 红线）
+  batch_size: 64
+  num_workers: 4
+  pc_balanced: false           # pplcnt 生产级平衡子样（可选；缺省全窗+加权 CE）
+  stats_subsample: 2000        # channel_std 统计量的 train 窗子样（磁盘缓存复用）
+model:                         # encoder 架构；PC_pc_sionna ckpt 部分迁移（blocks/场景支路）
+  dim: 256
+  depth: 8
+  num_heads: 4
+  ffn_dim: 1024
+  dropout: 0.0
+  scene_mode: pc               # pc（主）| none | onehot；shuffled = pc 本体 + eval 场景错配
+  n_patches: 64
+  patch_size: 32
+  geo_dropout: 0.0
+har_csi:                       # 与 v1 逐位同款（rx0+rx1 幅度 rx-major）
+  channels: 256
+  time_steps: 300              # 全库窗口恰 300 帧（零填充）
+  patch_c: 32                  # 32 SC/patch 行（行 0-3=RX0，4-7=RX1）→ grid_c=8
+  patch_t: 100                 # 100 帧（1s）→ grid_t=3；CSI tokens = 8×3=24
+probe:
+  lr: 0.001
+  weight_decay: 0.01
+  epochs: 20                   # 数据 ×20 vs v1；总步数仍 ~4× v1（100ep×12步）
+finetune:
+  head_lr: 0.0001
+  backbone_lr: 0.0001
+  weight_decay: 0.01
+  epochs: 20
+log:
+  save_dir: ./har_eval_results
+_variant: "sionna_har_v2 three-task downstream (har 10c / pplcnt 4c weighted-CE+macro /\
+  pplid 42c; production-level split 85/15 shared across tasks; amplitude (256,300);\
+  pretrain source = 2500-scene PC_pc_sionna. Naming: pplcnt=people counting,\
+  pplid=people identification, pc=point-cloud conditioning only."
