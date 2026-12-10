@@ -132,14 +132,16 @@ class SionnaHarV2Corpus:
             label = lambda w: w['count'] - 1                  # 1-4 人 -> 0-3
             self.class_names = ['1p', '2p', '3p', '4p']
         else:                                                 # pplid
-            keep = lambda w: w['count'] == 1
             if self.pplid_base:
                 ident = lambda w: w['identities'][0].split('__')[0]
-                ids = sorted({ident(w) for w in wins if w['count'] == 1})
-                ids = [i for i in ids if i not in PI_DROP_NEAR_DUP_BASES]
+                # 基座级：近重复基座对（含其全部 d0/d1 窗口）整体剔除——
+                # 否则这些窗口的标签映射会 KeyError（D82 首轮训练机 bug）
+                keep = lambda w: (w['count'] == 1
+                                  and ident(w) not in PI_DROP_NEAR_DUP_BASES)
             else:
                 ident = lambda w: w['identities'][0]
-                ids = sorted({ident(w) for w in wins if w['count'] == 1})
+                keep = lambda w: w['count'] == 1
+            ids = sorted({ident(w) for w in wins if keep(w)})
             idx = {n: i for i, n in enumerate(ids)}
             label = lambda w: idx[ident(w)]
             self.class_names = ids
