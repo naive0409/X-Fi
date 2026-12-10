@@ -40,6 +40,11 @@ TASKS = ('har', 'pplcnt', 'pplid')
 # 与 sionna_gen/har_build.ACTIVITIES 同序（标签索引稳定）
 ACTIVITIES = ['walk', 'walk_slow', 'jog', 'stand_idle', 'wave', 'type_keyboard',
               'sit_down', 'stand_up', 'fall', 'bend_pickup']
+# PI 基座级协议：近重复基座对（体型三元组欧氏距离 <0.03，D81b 体型分析）——
+# 剔除每对第二成员（pplid_base=True 时生效）；d0/d1 抽样合并为同基座类
+PI_DROP_NEAR_DUP_BASES = {'female_adult_police_02',
+                          'original_male_adult_construction_03',
+                          'original_male_adult_police_04'}
 
 
 def load_windows(win_dir=WIN_DIR):
@@ -73,12 +78,13 @@ class SionnaHarV2Corpus:
     def __init__(self, task='har', seq_dir=SEQ_DIR, win_dir=WIN_DIR,
                  env_dir=ENV_DIR, train_frac=0.85, seed=3407, pc_balanced=False,
                  delta_baseline=False, room_holdout=0, input_mode='raw',
-                 awgn_snr_db=None):
+                 awgn_snr_db=None, pplid_base=False):
         assert task in TASKS, task
         assert input_mode in ('raw', 'dev', 'detrend'), input_mode
         self.task, self.seq_dir, self.env_dir = task, seq_dir, env_dir
         self.delta_baseline = bool(delta_baseline)   # Δcsi = 窗 − 空室基线（已知空室先验；仅诊断口径）
         self.room_holdout = int(room_holdout)        # >0 = 留房划分（未见房间泛化口径）
+        self.pplid_base = bool(pplid_base)           # PI 基座级标签（合并 d0/d1 抽样；剔除近重复基座）
         # input_mode 口径（train/serving 一致性：部署时必须同样可得）：
         #   'raw'     原始物理 CSI（静态场完美可记忆——D75 raw 域失败口径）
         #   'dev'     接收机等效观测层（har_receiver：栅格偏移+射频响应+相位；
@@ -127,9 +133,15 @@ class SionnaHarV2Corpus:
             self.class_names = ['1p', '2p', '3p', '4p']
         else:                                                 # pplid
             keep = lambda w: w['count'] == 1
-            ids = sorted({w['identities'][0] for w in wins if w['count'] == 1})
+            if self.pplid_base:
+                ident = lambda w: w['identities'][0].split('__')[0]
+                ids = sorted({ident(w) for w in wins if w['count'] == 1})
+                ids = [i for i in ids if i not in PI_DROP_NEAR_DUP_BASES]
+            else:
+                ident = lambda w: w['identities'][0]
+                ids = sorted({ident(w) for w in wins if w['count'] == 1})
             idx = {n: i for i, n in enumerate(ids)}
-            label = lambda w: idx[w['identities'][0]]
+            label = lambda w: idx[ident(w)]
             self.class_names = ids
         self.n_classes = len(self.class_names)
         self.samples = []

@@ -26,7 +26,7 @@ sit_rooms_per_id: 2
 bend_rooms_per_id: 1
 fall_rooms_per_id: 2
 pc_counts: [2, 3, 4]
-pc_per_count: 80
+pc_per_count: 300
 pi_prods_per_id: 1
 # RT
 rt_sps: 1000000

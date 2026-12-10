@@ -148,6 +148,9 @@ def main():
                              'detrend=逐窗复数均值减除（部署可得的显式去静态）')
     parser.add_argument('--snr-db', type=float, default=None,
                         help='dev/raw 口径附加 AWGN（缺省不加噪）')
+    parser.add_argument('--pplid-base', action='store_true',
+                        help='pplid 基座级标签（合并 d0/d1 抽样；剔除 3 个近重复基座 '
+                             '→ 18 类；D81b 证据：抽样级身份不可分、基座级部分可分）')
     parser.add_argument('--split', type=str, default='prod',
                         choices=['prod', 'room'],
                         help='prod=生产分层（缺省）；room=留房 loso-room（未见房间泛化）')
@@ -189,7 +192,8 @@ def main():
                                pc_balanced=(args.pc_balanced and args.task == 'pplcnt'),
                                delta_baseline=delta_bl,
                                room_holdout=(80 if args.split == 'room' else 0),
-                               input_mode=input_mode, awgn_snr_db=snr_db)
+                               input_mode=input_mode, awgn_snr_db=snr_db,
+                               pplid_base=bool(args.pplid_base and args.task == 'pplid'))
     if delta_bl:
         print('delta_baseline: 特征 = |窗 CSI − 空室基线|（已知空室先验，协议声明）')
     if input_mode == 'dev':
