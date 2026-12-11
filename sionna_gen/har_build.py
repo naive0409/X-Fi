@@ -603,15 +603,16 @@ def run_production(spec, cfg, characters, verbose=True):
     persons_spec = spec.get('persons') or [
         {'activity': spec['activity'], 'identity': spec['identity']}]
 
-    # 站位（多人首位走廊层级位，其余自由位并保持间距；行走者短路径）
+    # 站位（多人首位走廊层级位，其余按层级走廊采样并保持间距；行走者短路径）
+    # D83 修正：非首位曾用均匀自由站位——实测 74% 落在离 LOS >2m 的弱暴露区
+    # （p50 3.6m），"多出来的人"对链路几乎不可见 → 2p 类按构造塌陷
     placements, taken = [], []
     for pi, ps in enumerate(persons_spec):
         if spec['group'] == 'pc':
-            if pi == 0:
-                spot = corridor_spot(meta, lay, spec['tier'], rng,
-                                     other_spots=taken)
-            else:
-                spot = free_spot(meta, rng, other_spots=taken)
+            t_p = (spec['tier'] if pi == 0 else
+                   str(rng.choice(['strong', 'mid', 'weak'],
+                                  p=list(cfg.tier_probs))))
+            spot = corridor_spot(meta, lay, t_p, rng, other_spots=taken)
             if ps['activity'] in LOCO_CLASSES:
                 wp = short_path_from(meta, rng, spot, 3.5)
                 pl = ({'path_wps': wp} if wp
