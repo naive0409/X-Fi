@@ -1,0 +1,56 @@
+seed: 3407
+data:
+  seq_dir: ../sionna_har_dataset_v2/productions
+  win_dir: ../sionna_har_dataset_v2/windows
+  env_dir: ../data/har_env_pc
+  train_frac: 0.85             # 生产级划分（预训语料 = train 生产；零测试泄漏）
+  include_test: false          # true = 显式纳入 test 生产窗口（无标签 SSL，协议声明）
+  batch_size: 256
+  num_workers: 4
+  val_split: 0.05              # SSL 诊断 val：逐生产窗口尾部 5%
+  cache_max_gb: 8
+  pin_memory: false
+model:
+  dim: 256
+  depth: 8
+  num_heads: 4
+  ffn_dim: 1024
+  dropout: 0.0
+  scene_mode: pc               # pc（主）| none
+  n_patches: 64                # 环境点云 patch 数（=pc tokens；房间级 env 共享）
+  patch_size: 32
+  geo_dropout: 0.0
+  target_mode: csi_only
+  predictor:
+    depth: 4
+    num_heads: 4
+    ffn_dim: 512
+    dropout: 0.0
+har_csi:                       # 与下游 v2 口径逐位一致（80 CSI tokens → 近全量迁移）
+  channels: 256                # rx0+rx1 × 128 子载波（rx-major 幅度）
+  time_steps: 300              # 3s × 100Hz
+  patch_c: 32                  # 32 SC/patch 行（行 0-3=RX0，4-7=RX1）→ grid_c=8
+  patch_t: 30                  # 30 帧/token（0.3s）→ grid_t=10
+optim:
+  lr: 0.001
+  weight_decay: 0.05
+  warmup_epochs: 5
+  epochs: 60
+ema:
+  base_momentum: 0.996
+mask:
+  token_mask_rate: 0.5
+  rect_c: 2                    # (2×3) 块（8×10 网格）
+  rect_t: 3
+  link_dropout_prob: 0.3       # 整通道行（8 token）掩
+p1:
+  weight: 0.3
+  ramp_epochs: 5
+log:
+  save_dir: ./pc_checkpoints
+  save_every_epochs: 10
+_variant: "sionna_har_dataset_v2 in-domain pretrain (D84): PCSIJEPA on 3756\\
+  productions / 23268 windows (train-split prods only, zero test leakage);\\
+  CSI amplitude (256,300) rx-major; tokenizer geometry aligned with v2\\
+  downstream (8x10 tokens) for near-full weight transfer; scene = room-level\\
+  env point cloud patches (same source as downstream pc conditioning)."
