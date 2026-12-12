@@ -283,7 +283,8 @@ def main():
                              f'{"_db" if delta_bl else ""}'
                              f'{"_dev" if input_mode == "dev" else ""}'
                              f'{"_detrend" if input_mode == "detrend" else ""}'
-                             f'{"_room" if args.split == "room" else ""}.npz')
+                             f'{"_room" if args.split == "room" else ""}'
+                             f'_c{corpus.chver}.npz')
         mean, std = channel_stats(corpus, tr, device,
                                   n_sub=int(dc.get('stats_subsample', 2000)),
                                   cache=cache, seed=cfg['seed'])

@@ -85,6 +85,17 @@ class SionnaHarV2Corpus:
         self.delta_baseline = bool(delta_baseline)   # Δcsi = 窗 − 空室基线（已知空室先验；仅诊断口径）
         self.room_holdout = int(room_holdout)        # >0 = 留房划分（未见房间泛化口径）
         self.pplid_base = bool(pplid_base)           # PI 基座级标签（合并 d0/d1 抽样；剔除近重复基座）
+        # 数据版本（信道装配 chver，读首个生产 meta）——channel_std 缓存名
+        # 必须区分数据版本：D83b 事故 = 旧 chver3 缓存被 chver4 重跑复用，
+        # 归一化统计与新数据失配（下游降幅被污染）
+        self.chver = 1
+        try:
+            probe_meta = os.path.join(self.seq_dir, 'prod_00000', 'meta.json')
+            if os.path.exists(probe_meta):
+                with open(probe_meta) as f:
+                    self.chver = int(json.load(f).get('chver', 1))
+        except Exception:
+            pass
         # input_mode 口径（train/serving 一致性：部署时必须同样可得）：
         #   'raw'     原始物理 CSI（静态场完美可记忆——D75 raw 域失败口径）
         #   'dev'     接收机等效观测层（har_receiver：栅格偏移+射频响应+相位；
