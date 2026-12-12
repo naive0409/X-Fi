@@ -185,7 +185,7 @@ class HarGenConfig:
     mat_jitter: float = 0.2                     # 材质 εr/σ ±20% 域随机化
     scatter_coeff: float = 0.4                  # 墙面/家具漫散射系数
     path_occlusion: bool = True                 # D83b：人体对房间多径的遮挡
-    channel_version: int = 3                    # 信道装配版本（入 spec_fp——
+    channel_version: int = 4                    # 信道装配版本（入 spec_fp——
     #                                           D83b：CAL RT 锚定 0.0026 + 多径
     #                                           遮挡；递增触发全量 CSI 重做）
     workers: int = 12                           # LPT 分配进程数（plan 时使用）

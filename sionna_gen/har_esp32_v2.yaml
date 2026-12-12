@@ -35,4 +35,4 @@ mat_jitter: 0.2
 scatter_coeff: 0.4
 workers: 12                       # LPT 分配进程数（produce 阶段 --worker k）
 path_occlusion: true              # D83b：人体对房间多径的遮挡调制
-channel_version: 3                # 信道装配版本（CAL RT 锚定 + 多径遮挡；递增触发全量重做）
+channel_version: 4                # 信道装配版本（CAL RT 锚定 + 多径遮挡；递增触发全量重做）

@@ -178,5 +178,5 @@ def path_occlusion_perturb(tx, rx, path_a, path_tau, path_vert,
         pen = np.maximum(block_radius - d.min(axis=1), 0.0).max(axis=-1)
         gam[:, j] = 10 ** (-block_db * (pen / block_radius) / 20.0)
     ph = np.exp(-2j * np.pi * freqs[None, :] * tau[active][:, None])  # (Na,F)
-    coef = (a[active][:, None] * (gam - 1.0))               # (T,Na)
+    coef = (gam - 1.0) * a[active][None, :]                 # (T,Na)×(1,Na)
     return coef @ ph                                        # (T,F)

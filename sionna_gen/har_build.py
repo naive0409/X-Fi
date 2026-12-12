@@ -926,16 +926,25 @@ def phase_produce(cfg, worker=None, limit=None, verbose=True):
     if limit:
         specs = specs[:limit]
     t_all = time.perf_counter()
-    n_ok = n_qc = 0
+    n_ok = n_qc = n_fail = 0
     for i, s in enumerate(specs):
-        ok, qc, _ = run_production(s, cfg, characters, verbose=verbose)
+        try:
+            ok, qc, _ = run_production(s, cfg, characters, verbose=verbose)
+        except Exception as ex:
+            # 单生产崩溃不拖垮 worker（D83b occ 首跑 12 worker 逐个全崩的教训）
+            print(f'[fail] prod_{s["seq_id"]:05d} 异常: {ex!r:.120}', flush=True)
+            n_fail += 1
+            continue
         n_ok += int(ok)
         n_qc += int(not ok)
         if verbose and (i + 1) % 20 == 0:
             print(f'  worker{worker}: {i + 1}/{len(specs)} '
                   f'（{(time.perf_counter() - t_all) / 60:.0f} min）', flush=True)
+    if n_fail:
+        print(f'worker{worker} 异常生产 {n_fail} 个（重跑同命令可补）', flush=True)
     print(f'worker{worker} 完成: {len(specs)} 生产（QC PASS {n_ok} / '
-          f'带 QC 项 {n_qc}），耗时 {(time.perf_counter() - t_all) / 3600:.2f} h')
+          f'带 QC 项 {n_qc} / 异常 {n_fail}），'
+          f'耗时 {(time.perf_counter() - t_all) / 3600:.2f} h')
 
 
 def print_plan_stats(specs, cfg):
@@ -970,7 +979,8 @@ def main():
     ap = argparse.ArgumentParser('HAR v2 感知语料编排器')
     ap.add_argument('--config', default=None)
     ap.add_argument('--plan', action='store_true')
-    ap.add_argument('--phase', choices=['baselines', 'produce'], default=None)
+    ap.add_argument('--phase', choices=['baselines', 'baselines-paths',
+                                        'produce'], default=None)
     ap.add_argument('--worker', type=int, default=None)
     ap.add_argument('--baselines-shard', default=None, metavar='K/N',
                     help='基线分片并行（K/N：第 K 片 / 共 N 片）')
