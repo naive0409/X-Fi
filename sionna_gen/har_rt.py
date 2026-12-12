@@ -261,6 +261,45 @@ def baseline_solve(room_xml, layout, out_dir, sps=1_000_000, seed=RT_SEED,
             'timing': timing}
 
 
+def baseline_paths_solve(room_xml, layout, out_dir, sps=1_000_000, seed=RT_SEED,
+                         mat_jitter=None, verbose=True):
+    """specular-only 求解 + 逐路径导出（多径遮挡用；与 baseline_solve 的
+    csi_spec 同种子同设置（含材质抖动），求和应与 csi_spec 一致）。
+
+    返回 dict: a (n_rx,P) c64 / tau (n_rx,P) f64 / vert (n_rx,P,D,3) f32
+    （D=max_depth 交互点，零槽 = 无效）/ tx / rx。
+    直射径（零有效交互点）不导出——其遮挡由 los_blockage_series 处理，
+    避免双重计入。"""
+    from sionna.rt import PathSolver
+    raw = room_xml_raw(room_xml)
+    os.makedirs(out_dir, exist_ok=True)
+    scene = _load_scene_with(raw, [], os.path.join(out_dir,
+                                                   f'_bp_{os.getpid()}.xml'))
+    n_rx = _add_radios(scene, layout)
+    set_scatter_coefficient(scene)
+    if mat_jitter:
+        apply_mat_jitter(scene, mat_jitter)
+    solver = PathSolver(deterministic=True)
+    paths = solver(scene, seed=seed, **solver_kw(False, sps))
+    a, tau = paths.cir(normalize_delays=False, out_type='numpy')
+    a = np.asarray(a)
+    a = a[..., 0] if a.ndim == 6 else a
+    a = a.reshape(n_rx, -1).astype(np.complex64)
+    tau = np.asarray(tau, dtype=np.float64).reshape(n_rx, -1)
+    vert = np.asarray(paths.vertices, dtype=np.float32)   # (D, n_rx, 1, P, 3)
+    vert = vert[:, :, 0].transpose(1, 0, 2, 3)            # (n_rx, D, P, 3)
+    vert = vert.transpose(0, 2, 1, 3)                     # (n_rx, P, D, 3)
+    # 无交互点的路径（直射径）标记：全零交互
+    los_mask = (np.abs(vert) < 1e-9).all(axis=(-1, -2))   # (n_rx, P)
+    a[los_mask] = 0                                       # 直射径从遮挡集剔除
+    if verbose:
+        print(f'  路径导出: {a.shape[1]} 路径/RX（直射径剔除 '
+              f'{int(los_mask.sum())}）')
+    return {'a': a, 'tau': tau, 'vert': vert,
+            'tx': np.asarray(layout['tx']), 'rx': np.asarray(layout['rx']),
+            'max_depth': 3}
+
+
 def solve_frames(room_xml, frames_dirs, layout, out_dir, sps=1_000_000,
                  seed=RT_SEED, frame_ids=None, verbose=True,
                  perm=BODY_PERMITTIVITY, cond=BODY_CONDUCTIVITY):

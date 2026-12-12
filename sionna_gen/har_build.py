@@ -52,8 +52,8 @@ from .config import HarGenConfig, load_har_config
 from .har_bake import (ASSET_ROOT, bake_sequence, list_clips,
                        scan_pelvis_curve)
 from .har_channel import body_channel_model, los_blockage_series
-from .har_rt import (baseline_solve, device_layout, los_corridor_point,
-                     solve_frames, subcarrier_freqs)
+from .har_rt import (baseline_solve, baseline_paths_solve, device_layout,
+                     los_corridor_point, solve_frames, subcarrier_freqs)
 from .trajectory import blocker_boxes, point_free, segment_free
 
 # 活动组（采样矩阵结构）
@@ -152,6 +152,31 @@ def layout_of(cfg, inst, meta):
 def baseline_path(cfg, inst):
     return os.path.join(cfg.out_root, 'baselines',
                         f"room{inst['room']}_L{inst['layout']}.npz")
+
+
+def baseline_paths_path(cfg, inst):
+    return os.path.join(cfg.out_root, 'baselines',
+                        f"room{inst['room']}_L{inst['layout']}_paths.npz")
+
+
+def load_baseline_paths(cfg, inst, scene_xml=None):
+    "实例的逐路径导出（specular；缺失且给 scene_xml 时现解）。None = 无遮挡。"
+    path = baseline_paths_path(cfg, inst)
+    if os.path.exists(path):
+        with np.load(path) as z:
+            return {k: z[k] for k in ('a', 'tau', 'vert')}
+    if scene_xml is None:
+        return None
+    scene_dir = os.path.join(cfg.scene_root, f"scene_{inst['room']}")
+    with open(os.path.join(scene_dir, 'metadata.json')) as f:
+        meta = json.load(f)
+    lay = layout_of(cfg, inst, meta)
+    res = baseline_paths_solve(scene_xml, lay,
+                               os.path.join(cfg.out_root, 'baselines'),
+                               sps=cfg.baseline_sps,
+                               mat_jitter=lay['mat_jitter'], verbose=True)
+    np.savez_compressed(path, a=res['a'], tau=res['tau'], vert=res['vert'])
+    return {'a': res['a'], 'tau': res['tau'], 'vert': res['vert']}
 
 
 def load_or_solve_baseline(cfg, inst, meta, scene_xml, verbose=False):
@@ -574,14 +599,17 @@ def run_production(spec, cfg, characters, verbose=True):
     prod_dir = os.path.join(cfg.out_root, 'productions', f'prod_{seq_id:05d}')
     meta_path = os.path.join(prod_dir, 'meta.json')
     csi_path = os.path.join(prod_dir, 'csi.npz')
-    spec_fp = json.dumps({k: spec[k] for k in
-                          ('group', 'activity', 'identity', 'room', 'layout',
-                           'tier', 'speed', 'mirror')}, sort_keys=True)
+    spec_fp = json.dumps({**{k: spec[k] for k in
+                             ('group', 'activity', 'identity', 'room',
+                              'layout', 'tier', 'speed', 'mirror')},
+                          'chver': getattr(cfg, 'channel_version', 1)},
+                         sort_keys=True)
+    m_old = None
     if os.path.exists(meta_path):
         try:
             with open(meta_path) as f:
-                m = json.load(f)
-            if m.get('spec_fp') == spec_fp and os.path.exists(csi_path):
+                m_old = json.load(f)
+            if m_old.get('spec_fp') == spec_fp and os.path.exists(csi_path):
                 return True, [], {}
             print(f'[redo] prod_{seq_id:05d} spec 变更或产物残缺，重做')
         except Exception:
@@ -631,11 +659,29 @@ def run_production(spec, cfg, characters, verbose=True):
         pl['identity'] = ps['identity']
         placements.append(pl)
 
-    # 烘焙
+    # 信道重做快路径（channel_version 递增）：几何未变——复用已持久化的
+    # 人体表面点与旧 meta 的站位/标签，免烘焙免站位重采样
+    fast = (m_old is not None and not strong
+            and all(os.path.exists(os.path.join(prod_dir, f'body_points_p{pi}.npy'))
+                    for pi in range(len(m_old['persons'])))
+            and len(m_old['persons']) == len(persons_spec))
+    if fast:
+        placements = []
+        for pi, p_old in enumerate(m_old['persons']):
+            placements.append({'activity': p_old['activity'],
+                               'identity': p_old['identity'],
+                               'spot': p_old.get('spot'),
+                               'path_wps': p_old.get('path_wps')})
+
+    # 烘焙（快路径跳过）
     t0 = time.perf_counter()
     bake_dirs, bake_metas, windows_info = [], [], []
     qc = []
+    bake_metas_fast = []
     for pi, pl in enumerate(placements):
+        if fast:
+            bake_metas_fast.append({'pl': pl})
+            continue
         ident = characters[pl['identity']]
         clip, window, kw, t_min = choose_clip_and_window(spec, pl, pl, cfg, rng)
         frames_dir = os.path.join(prod_dir, f'bake_p{pi}')
@@ -656,14 +702,18 @@ def run_production(spec, cfg, characters, verbose=True):
     freqs = subcarrier_freqs()
     base = load_or_solve_baseline(cfg, inst, meta, scene_xml)
     n_rx = len(base['rx'])
-    bps = [np.load(os.path.join(bd, 'body_points.npy')) for bd in bake_dirs]
+    if fast:
+        bps = [np.load(os.path.join(prod_dir, f'body_points_p{pi}.npy'))
+               for pi in range(len(placements))]
+    else:
+        bps = [np.load(os.path.join(bd, 'body_points.npy')) for bd in bake_dirs]
     T = min(b.shape[0] for b in bps)
     t1 = time.perf_counter()
     if strong:
         csi_rt, t_rt = solve_frames(scene_xml, bake_dirs, lay, prod_dir,
                                     sps=cfg.rt_sps, verbose=False)
         csi = csi_rt[:T] + (base['csi'] - base['csi_spec'])[None, :, :]
-        for pi in range(len(bake_dirs)):
+        for pi in range(len(bps)):
             for ri, r in enumerate(base['rx']):
                 att = los_blockage_series(base['tx'], r, bps[pi][:T])
                 csi[:, ri, :] += np.outer(att - 1.0, base['los_csi'][ri])
@@ -671,29 +721,41 @@ def run_production(spec, cfg, characters, verbose=True):
                      'per_frame_ms': t_rt.get('per_frame_ms')}
     else:
         csi = np.broadcast_to(base['csi'], (T, n_rx, len(freqs))).copy()
-        for pi in range(len(bake_dirs)):
-            sc = characters[placements[pi]['identity']]['scale_xyz']
+        paths_data = (load_baseline_paths(cfg, inst, scene_xml)
+                      if cfg.path_occlusion else None)
+        if paths_data is None and cfg.path_occlusion and verbose:
+            print('  [warn] 路径导出缺失，多径遮挡跳过')
+        for pi in range(len(bps)):
             a_body = body_area(placements[pi]['identity'], characters, cfg)
             for ri, r in enumerate(base['rx']):
                 csi[:, ri, :] += body_channel_model(
                     base['tx'], r, bps[pi][:T], freqs,
                     los_csi=base['los_csi'][ri], a_body=a_body)
+                if paths_data is not None:
+                    from sionna_gen.har_channel import path_occlusion_perturb
+                    csi[:, ri, :] += path_occlusion_perturb(
+                        base['tx'], r, paths_data['a'][ri],
+                        paths_data['tau'][ri], paths_data['vert'][ri],
+                        bps[pi][:T], freqs)
         timing_rt = {'model_s': round(time.perf_counter() - t1, 2)}
 
-    # QC
-    for pi, bm in enumerate(bake_metas):
-        b = bm['bmeta']
-        sc = characters[placements[pi]['identity']]['scale_xyz']
-        if (bm['pl']['activity'] == SIT_ACTIVITY
-                and min(b['pelvis_z']) > 0.75 * sc[1]):
-            qc.append(f'p{pi} sit 未达坐深 (pelvis {min(b["pelvis_z"]):.2f})')
-        if bm['pl']['activity'] == FALL_CLASS:
-            zb = min(bb['min'][2] for bb in b['bbox'])
-            if zb > 0.45:
-                qc.append(f'p{pi} fall 未触地 (min z {zb:.2f})')
-        zmin = min(bb['min'][2] for bb in b['bbox'])
-        if zmin < -0.08:
-            qc.append(f'p{pi} 人体入地 (min z {zmin:.2f})')
+    # QC（快路径：几何未变，沿用旧 QC 记录）
+    if fast:
+        qc = list(m_old.get('qc', []))
+    else:
+        for pi, bm in enumerate(bake_metas):
+            b = bm['bmeta']
+            sc = characters[placements[pi]['identity']]['scale_xyz']
+            if (bm['pl']['activity'] == SIT_ACTIVITY
+                    and min(b['pelvis_z']) > 0.75 * sc[1]):
+                qc.append(f'p{pi} sit 未达坐深 (pelvis {min(b["pelvis_z"]):.2f})')
+            if bm['pl']['activity'] == FALL_CLASS:
+                zb = min(bb['min'][2] for bb in b['bbox'])
+                if zb > 0.45:
+                    qc.append(f'p{pi} fall 未触地 (min z {zb:.2f})')
+            zmin = min(bb['min'][2] for bb in b['bbox'])
+            if zmin < -0.08:
+                qc.append(f'p{pi} 人体入地 (min z {zmin:.2f})')
     if not np.isfinite(csi).all():
         qc.append('CSI 含 NaN/Inf')
     if csi.shape[0] < n_frames * 0.8:
@@ -708,7 +770,7 @@ def run_production(spec, cfg, characters, verbose=True):
             (bm['t_min'] - bm['window'][0])
             / max(bm['window'][1] - bm['window'][0], 1e-6) * bm['bmeta']['n_frames'])))
 
-    # 产物整理：关节/表面点移到生产根目录，PLY 清理
+    # 产物整理（快路径无烘焙产物）：关节/表面点移到生产根目录，PLY 清理
     for pi, bd in enumerate(bake_dirs):
         for name, dst in (('joint_trajectory.npy', f'joints_p{pi}.npy'),
                           ('body_points.npy', f'body_points_p{pi}.npy')):
@@ -717,25 +779,29 @@ def run_production(spec, cfg, characters, verbose=True):
                 shutil.move(src, os.path.join(prod_dir, dst))
         shutil.rmtree(bd, ignore_errors=True)
 
-    windows = []
-    for a0 in offs:
-        acts, idents = [], []
-        for pi, bm in enumerate(bake_metas):
-            pl = bm['pl']
-            if spec.get('group') == 'sit':
-                center = a0 + win_len // 2
-                a = ('sit_down' if bm['f_min'] is None
-                     or center < bm['f_min'] else 'stand_up')
-            else:
-                a = pl['activity']
-            acts.append(a)
-            idents.append(pl['identity'])
-        w = {'prod': seq_id, 't0_frame': int(a0), 'n_frames': win_len,
-             'activities': sorted(set(acts)), 'identities': sorted(set(idents)),
-             'count': len(acts), 'tier': spec['tier'], 'room': spec['room'],
-             'layout': spec['layout'], 'speed': spec['speed'],
-             'mirror': spec['mirror']}
-        windows.append(w)
+    if fast:
+        windows = m_old.get('windows', [])
+    else:
+        windows = []
+        for a0 in offs:
+            acts, idents = [], []
+            for pi, bm in enumerate(bake_metas):
+                pl = bm['pl']
+                if spec.get('group') == 'sit':
+                    center = a0 + win_len // 2
+                    a = ('sit_down' if bm['f_min'] is None
+                         or center < bm['f_min'] else 'stand_up')
+                else:
+                    a = pl['activity']
+                acts.append(a)
+                idents.append(pl['identity'])
+            w = {'prod': seq_id, 't0_frame': int(a0), 'n_frames': win_len,
+                 'activities': sorted(set(acts)),
+                 'identities': sorted(set(idents)),
+                 'count': len(acts), 'tier': spec['tier'], 'room': spec['room'],
+                 'layout': spec['layout'], 'speed': spec['speed'],
+                 'mirror': spec['mirror']}
+            windows.append(w)
     shard = os.path.join(cfg.out_root, 'windows',
                          f'w_{spec.get("worker", 0)}.jsonl')
     os.makedirs(os.path.dirname(shard), exist_ok=True)
@@ -744,25 +810,30 @@ def run_production(spec, cfg, characters, verbose=True):
             f.write(json.dumps(w, ensure_ascii=False) + '\n')
 
     np.savez_compressed(csi_path, csi=csi.astype(np.complex64))
-    persons_meta = []
-    for pi, bm in enumerate(bake_metas):
-        b, pl = bm['bmeta'], bm['pl']
-        persons_meta.append({
-            'activity': pl['activity'], 'identity': pl['identity'],
-            'gender': characters[pl['identity']].get('gender'),
-            'scale_xyz': list(characters[pl['identity']]['scale_xyz']),
-            'clip': os.path.basename(bm['clip']),
-            'window_s': list(bm['window']), 'n_frames': b['n_frames'],
-            'placement_mode': b['placement_mode'],
-            'spot': list(pl['spot']) if pl.get('spot') else None,
-            'path_wps': pl.get('path_wps'),
-            'pelvis_z_min': min(b['pelvis_z']),
-            'pelvis_z_max': max(b['pelvis_z'])})
+    if fast:
+        persons_meta = m_old['persons']
+    else:
+        persons_meta = []
+        for pi, bm in enumerate(bake_metas):
+            b, pl = bm['bmeta'], bm['pl']
+            persons_meta.append({
+                'activity': pl['activity'], 'identity': pl['identity'],
+                'gender': characters[pl['identity']].get('gender'),
+                'scale_xyz': list(characters[pl['identity']]['scale_xyz']),
+                'clip': os.path.basename(bm['clip']),
+                'window_s': list(bm['window']), 'n_frames': b['n_frames'],
+                'placement_mode': b['placement_mode'],
+                'spot': list(pl['spot']) if pl.get('spot') else None,
+                'path_wps': pl.get('path_wps'),
+                'pelvis_z_min': min(b['pelvis_z']),
+                'pelvis_z_max': max(b['pelvis_z'])})
     t_bake = round(time.perf_counter() - t0 - (timing_rt.get('rt_s', 0)
                                                + timing_rt.get('model_s', 0)), 2)
     out_meta = {'seq_id': seq_id, 'spec_fp': spec_fp, 'group': spec['group'],
                 'tier': spec['tier'], 'room': spec['room'],
                 'layout': spec['layout'],
+                'chver': getattr(cfg, 'channel_version', 1),
+                'path_occlusion': bool(cfg.path_occlusion),
                 'room_size': meta['room'],
                 'tx_xyz': list(base['tx']), 'rx_xyz': [list(r) for r in base['rx']],
                 'n_frames': int(T), 'n_persons': len(bake_dirs),
@@ -783,6 +854,37 @@ def run_production(spec, cfg, characters, verbose=True):
 
 
 # ---------------------------------------------------------------- 阶段入口
+def phase_baselines_paths(cfg, limit=None, shard=None):
+    "逐路径导出 solve（多径遮挡用；specular-only，与 csi_spec 同种子同设置）。"
+    insts = room_instances(cfg)
+    if shard is not None:
+        k, n_shard = shard
+        insts = [i for idx, i in enumerate(insts) if idx % n_shard == k]
+    if limit:
+        insts = insts[:limit]
+    t_all = time.perf_counter()
+    n = 0
+    for inst in insts:
+        if os.path.exists(baseline_paths_path(cfg, inst)):
+            continue
+        scene_dir = os.path.join(cfg.scene_root, f"scene_{inst['room']}")
+        with open(os.path.join(scene_dir, 'metadata.json')) as f:
+            meta = json.load(f)
+        lay = layout_of(cfg, inst, meta)
+        res = baseline_paths_solve(os.path.join(scene_dir, 'scene.xml'), lay,
+                                   os.path.join(cfg.out_root, 'baselines'),
+                                   sps=cfg.baseline_sps,
+                                   mat_jitter=lay['mat_jitter'], verbose=True)
+        np.savez_compressed(baseline_paths_path(cfg, inst), a=res['a'],
+                            tau=res['tau'], vert=res['vert'])
+        n += 1
+        if n % 20 == 0:
+            print(f'路径导出进度(shard{shard}) {n}/{len(insts)}'
+                  f'（{(time.perf_counter()-t_all)/60:.0f} min）', flush=True)
+    print(f'路径导出完成(shard{shard})：新建 {n}/{len(insts)}，'
+          f'耗时 {(time.perf_counter() - t_all) / 60:.0f} min', flush=True)
+
+
 def phase_baselines(cfg, limit=None, shard=None):
     """空室基线：每实例 3 solve（主/specular/LOS 差分）。瓶颈是场景加载
     （~15s，GPU 求解仅 ~4s）——支持分片并行（--baselines-shard k/N）。"""
@@ -892,6 +994,12 @@ def main():
             k, n = args.baselines_shard.split('/')
             shard = (int(k), int(n))
         phase_baselines(cfg, limit=args.limit, shard=shard)
+    elif args.phase == 'baselines-paths':
+        shard = None
+        if args.baselines_shard:
+            k, n = args.baselines_shard.split('/')
+            shard = (int(k), int(n))
+        phase_baselines_paths(cfg, limit=args.limit, shard=shard)
     elif args.phase == 'produce':
         phase_produce(cfg, worker=args.worker, limit=args.limit,
                       verbose=args.verbose)
