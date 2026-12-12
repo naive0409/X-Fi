@@ -136,7 +136,6 @@ def main():
         max_prods=args.limit_prods or None)
     base._CORPUS = corpus                       # 注入复用的 scene 分组辅助件
     train_idx = corpus.global_index()           # 预训语料只含 train 生产
-    train_prod_strata = collections.OrderedDict()
     val = []
     by_sc = {}
     for si, wi in train_idx:
