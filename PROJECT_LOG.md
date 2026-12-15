@@ -1683,3 +1683,82 @@ CUDA_VISIBLE_DEVICES=0 $C --task har --method har_scratch --scene-mode none --ru
   2. **房间可交换性**：未见房间零泛化代价（Δ 与 raw 双域确认）——环境信息对该任务族无增量信息的强证据；
   3. **评测纪律**：单 seed + 小 test 的正结果全部被证伪（+12.7pp → +0.8pp）——本线最大方法论教训；
   4. 环境信息的有效注入通道是**数据生成侧**（环境感知的合成语料本身），而非运行时 encoder 条件化——v2 语料即是证明。
+
+### 13.12 chver=4 接入与干净重跑判读（D76–D84 补记 + 待办 2/3/4 判读，2026-12-13）
+
+**背景（生成机移交，11 commits e19dae6→bb7accc 已 pull）**：D81 接收机等效观测层证伪 + detrend 去静态口径；D82 PI 基座级标签（18 类，剔 3 近重复基座）+ PC 扩容 300/档；D83 PC 站位修正（非首位人体层级走廊）；D83b 多径遮挡（人体衰减房间 specular 路径，baselines/*_paths.npz ×800）+ CAL RT 锚定 0.02→0.0026；channel_std 缓存按 `_c<chver>` 区分（f22f20a）。数据 chver=4：3756 生产 / 23,268 窗（raw 46,536 行含重做重复，读取层去重）/ baselines 800+800。PI 终局（D82/D83b）：42 类与 18 基座级 Δ/dev 均 ≈ 随机——**PI 在当前身份库（仿射缩放克隆）下不可成立**，重开条件 = 第二形体资产。
+
+**待办 2 干净重跑判读（chver=4 + `_c4` 缓存）**：
+| 口径 | har scratch | pplcnt scratch（overall/macro） | 2p 召回 |
+|:--|:--|:--|:--|
+| db（Δ 诊断上界） | **0.447/0.408** | —（对照臂缺失，见下） | — |
+| detrend（去 D̄） | 0.270/0.233 | 0.554/0.354 | **0.03** |
+| dev（部署可得） | 0.228/0.194 | 0.520/0.325 | **0.04** |
+- detrend 动态类近全灭确认（wave/type/sit_down/fall = 0/0/0/0）——移交 §3.2 结论在干净缓存下成立；其 overall 0.270>dev 0.228 纯由静态类（walk 0.57/stand_idle 0.76）撑起。
+- **dev 与 db 的差距（har 0.228 vs 0.447）= 部署可得性的代价度量**（22pp）。
+- **待办 3 触发**：干净缓存下 2p 召回仍 ≈0（detrend 0.03/dev 0.04）→ 按 D83b 预注册判据，**2p 瓶颈确认为"求和阴影饱和"表示层限制**——数据侧无单一旋钮，转模型侧（相位输入）或任务侧（序数回归），待人工决策。
+- pplid 基座级 db 0.057 / dev 0.049 ≈ 随机 0.056 —— PI 终局复核一致。
+- chver4 vs chver3 的 db 口径：har 0.447 vs 0.589——CAL RT 锚定 + 多径遮挡使人体扰动更小更真实，Δ 上界随之收窄。
+
+**待办 4 判读（PC_v2har 域内预训 60ep，loss 0.192→0.090 收敛正常）**：
+| 下游 | ft_v2pre | scratch | 差值 |
+|:--|:--|:--|:--|
+| har db | 0.309 | 0.447 | **−13.8pp** |
+| har dev | 0.237 | 0.228 | +0.9pp |
+| pplcnt db | 0.580/0.386 | **缺对照臂** | — |
+| pplcnt dev | 0.507/0.286 | 0.520/0.325 | −1.3pp/−3.9pp macro |
+**v2 域内预训收益判定：负或零（判据 ≥+3pp 全未达）**。har db 的显著负迁移机理：预训语料 = **raw 幅度**（sionna_har_v2_pc_data 复制 v1 方法，未实现 dev/detrend/db input_mode），tokenizer 几何与下游逐位一致 → **近全量迁移把 raw 域表征整体带入 Δ 域下游**（|Δcsi| 量级小 30×、局部谱结构不同）——域失配 × 全量迁移 = 负迁移。D84 设计缺口：缺 raw 下游对照臂（域匹配情形未测）。
+**崩溃诊断**：V2D83b{HAR,PPLCNT}_scratch_pc 两目录中断（仅 config+单 events）；同命令 2-epoch 复现**成功**——非代码 bug，环境性中断；待清理重跑。
+
+### 13.13 chver=4 点云收益正式判定（V2D85 批 1，2026-12-13 人工执行；判据 ≥+3pp）
+
+Δ 域 × 生产级划分 × PC_v2har（ft 臂，与 V2D84 ft_none 同 ckpt 隔离点云效应）+ PC_pc_sionna（probe 零样本臂）：
+
+| 臂 | har | pplcnt |
+|:--|:--|:--|
+| scratch_pc vs scratch_none | 0.419/0.375 vs 0.447/0.408 → **−2.8pp**（macro −3.3pp） | 0.568/0.408 vs 0.561/0.388 → +0.7pp（macro +2.0pp） |
+| **ft_pc vs ft_none（点云收益主判）** | 0.313/0.287 vs 0.309/0.277 → **+0.4pp** | 0.571/0.397 vs 0.580/0.386 → −0.9pp / **macro +1.1pp** |
+| ft_shuffled（反捷径） | 0.335 **>** ft_pc 0.313（无坍缩，错配更高） | macro 0.367 < 0.397（回落 −3.0pp，但 ft_pc 本身仅 +1.1pp） |
+| probe_pc vs probe_none（PC_pc_sionna 零样本） | 0.208 vs 0.213 → −0.5pp | （批 1 未含 pplcnt probe） |
+
+**判定：chver=4 上点云收益 = 零到负，判据 ≥+3pp 全未达**；唯一超阈项为 har 交互 −2.8pp（负方向）。pplcnt ft_shuf 的 macro 回落（−3.0pp）方向正确但基数不足（ft_pc 仅 +1.1pp），不构成正判定。**与 chver3 终审（§13.11）完全一致**——信道保真改造（chver=4）不改变结论。
+**chver=4 收束**：① 预训收益（域际 PC_pc_sionna / 域内 PC_v2har）= 零/负（域内还因 raw→Δ 域失配出现 −13.8pp 负迁移）；② 点云收益 = 零到负（prod 划分全口径）；③ 2p 可分性 = 表示层限制（转模型/任务侧待决策）；④ PI = 身份库限制不可成立。**v2 语料三任务的存活产出 = Δ 特征协议（0.447）+ dev 部署代价度量（22pp）+ 房间可交换性 + 多 seed 纪律**。
+
+### 13.14 v2 预训 → room638 跨语料迁移（人工问询后新开，2026-12-13；判据预注册）
+
+**动机**：PC_v2har（v2 域内预训，D84）从未接到 room638 真实下游（全库核实：room638 预训源仅 PC_pc_sionna/PC638_self/对照臂）。v2 预训 = HAR 任务族（时序幅度）+ 400 间合成房间场景支路——与 2500 定位域预训（D71 测过，self > sionna_pc）相比是未测的更近任务域。
+**协议**：18 类 all 域、`--seed 3408/3409/3410`（与 §13.10 sionna_pc 多 seed 锚点同 seed 集）、臂 = {probe_pc, probe_none, ft_pc, ft_none}。迁移深度与 PC_pc_sionna 逐位同款（tokenizer 重初始化 + blocks/场景支路迁移）。
+**判据（预注册）**：① 条件化 = v2pre 多 seed pc−none 均值（≥+3pp）；② 跨域预训质量 = v2pre-pc 多 seed 均值 vs sionna_pc 锚点 0.349±0.022（§13.10）；③ 参照：PC638_self D71 单 seed（B 0.438/C 0.617，挂账不判）。
+**命令**（12 条）：
+```bash
+CK=pc_checkpoints/PC_v2har/last.pth
+R="conda run -n xfi --no-capture-output python har_room638_downstream.py --pretrained $CK"
+# 卡 0（seeds 3408+3409，8 条）：
+for S in 3408 3409; do
+CUDA_VISIBLE_DEVICES=0 $R --method har_probe    --scene-mode pc   --seed $S --run-name V2PRHAR_probe_pc_S$S
+CUDA_VISIBLE_DEVICES=0 $R --method har_probe    --scene-mode none --seed $S --run-name V2PRHAR_probe_none_S$S
+CUDA_VISIBLE_DEVICES=0 $R --method har_finetune --scene-mode pc   --seed $S --run-name V2PRHAR_ft_pc_S$S
+CUDA_VISIBLE_DEVICES=0 $R --method har_finetune --scene-mode none --seed $S --run-name V2PRHAR_ft_none_S$S
+done
+# 卡 1（seed 3410，4 条）：
+for S in 3410; do
+CUDA_VISIBLE_DEVICES=1 $R --method har_probe    --scene-mode pc   --seed $S --run-name V2PRHAR_probe_pc_S$S
+CUDA_VISIBLE_DEVICES=1 $R --method har_probe    --scene-mode none --seed $S --run-name V2PRHAR_probe_none_S$S
+CUDA_VISIBLE_DEVICES=1 $R --method har_finetune --scene-mode pc   --seed $S --run-name V2PRHAR_ft_pc_S$S
+CUDA_VISIBLE_DEVICES=1 $R --method har_finetune --scene-mode none --seed $S --run-name V2PRHAR_ft_none_S$S
+done
+```
+**结果（2026-12-15，人工执行 12/12）**：
+
+| seed | probe_pc | probe_none | ft_pc | ft_none |
+|:--|:--|:--|:--|:--|
+| 3408 | 0.365 | 0.359 | 0.401 | 0.467 |
+| 3409 | 0.293 | 0.323 | 0.473 | 0.377 |
+| 3410 | 0.311 | 0.287 | 0.479 | 0.449 |
+| **均值±std** | **0.323±0.031** | **0.323±0.029** | **0.451±0.035** | **0.431±0.039** |
+
+**判定（预注册兑现）**：
+① **条件化：不成立**。probe 多 seed pc−none = **0.0pp**（逐 seed：−0.6/+3.0/+2.4）；ft = +2.0pp（逐 seed 摆动 **−6.6/+9.6/+3.0**——单 seed 观察完全不可靠的又一实证）。双双低于 +3pp 判据。
+② **跨域预训质量：v2pre ≈ sionna_pc（相当、略低）**。probe v2pre-pc 0.323±0.031 vs sionna_pc 0.349±0.022 → **−2.6pp（~1σ 内）**；v2pre-none 0.323 vs 0.343 → −2.0pp。**任务族更近的合成预训（HAR 时序幅度）没有带来更好的真实域迁移**——"预训域与下游任务族的距离"不是决定迁移质量的主变量。
+③ ft 臂（0.451/0.431）与 scratch 单 seed 锚点 0.413（D73，挂账）相比 +1.8~3.8pp——预训收益在真实域同样弱于判据。
+**整线终局（Phase B→PC→room638→HAR-SYN v1/v2→跨语料迁移）**：合成预训与点云条件化的全部价值假设——域内预训收益、点云条件化收益、跨域迁移优势（任务族匹配）——**至此全部检验完毕且均不成立**。room638 下游预训源四臂（2500 定位域 / v2 HAR 域 / self / scratch）在多 seed 口径下落在同一误差带内（probe 0.32–0.35、ft 0.43–0.45）。
