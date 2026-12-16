@@ -1762,3 +1762,68 @@ done
 ② **跨域预训质量：v2pre ≈ sionna_pc（相当、略低）**。probe v2pre-pc 0.323±0.031 vs sionna_pc 0.349±0.022 → **−2.6pp（~1σ 内）**；v2pre-none 0.323 vs 0.343 → −2.0pp。**任务族更近的合成预训（HAR 时序幅度）没有带来更好的真实域迁移**——"预训域与下游任务族的距离"不是决定迁移质量的主变量。
 ③ ft 臂（0.451/0.431）与 scratch 单 seed 锚点 0.413（D73，挂账）相比 +1.8~3.8pp——预训收益在真实域同样弱于判据。
 **整线终局（Phase B→PC→room638→HAR-SYN v1/v2→跨语料迁移）**：合成预训与点云条件化的全部价值假设——域内预训收益、点云条件化收益、跨域迁移优势（任务族匹配）——**至此全部检验完毕且均不成立**。room638 下游预训源四臂（2500 定位域 / v2 HAR 域 / self / scratch）在多 seed 口径下落在同一误差带内（probe 0.32–0.35、ft 0.43–0.45）。
+
+### 13.15 pplcnt 2p 任务侧方案：序数回归（D85，2026-12-15 人工选定，判据预注册）
+
+**背景**：13.12 待办 3 确认 2p 可分性为表示层限制（dev/detrend 口径 2p 召回 0.04/0.03）；人工决策先试任务侧序数回归（改动小、直接缓解 1p 多数类先验）。**基线澄清**：2p≈0 的问题在 **dev/detrend（部署口径）**；db 诊断口径 2p 召回 0.10–0.19（V2D85PPLCNT scratch_pc/none/ft_pc）——序数回归的主战场 = **dev**。
+**实现**：`--head ordinal`（仅 pplcnt）：累积 logit 头 mean-pool→LN→Linear(dim, K−1=3) 输出 P(y>k)，plain BCEWithLogits（无类权——累积形式自带再平衡：P(y>1) 的正例占比 28% vs 单类 2p 的 3%）；预测 = 期望秩 Σσ(z_k)+1 四舍五入；新增指标 **MAE(人数)**。编码器协议不变（scratch_none 先隔离损失函数效应）。
+**判据（预注册）**：
+- 主判：**dev 口径 2p 召回 0.04 → ≥0.15 为有效**（生产级 test 2p=147 窗，±1 样本≈0.7pp）
+- 次判：dev macro 不低于 CE 锚点 0.325 − 2pp；db 口径 2p（锚点 0.19）不劣化
+- 有效 → 扩展 ft/pc 臂；无效 → 表示层限制实锤（序数也不解决），转模型侧相位输入
+**命令**（2 条，scratch_none 隔离损失效应）：
+```bash
+C="conda run -n xfi --no-capture-output python sionna_har_v2_downstream.py --head ordinal"
+CUDA_VISIBLE_DEVICES=0 $C --config configs/sionna_har_v2_dev.yaml --task pplcnt --method har_scratch --scene-mode none --run-name V2ODPPLCNT_scratch_dev
+CUDA_VISIBLE_DEVICES=1 $C --config configs/sionna_har_v2_db.yaml  --task pplcnt --method har_scratch --scene-mode none --run-name V2ODPPLCNT_scratch_db
+```
+**结果（待人工运行后填）**：
+
+| 口径 | overall | macro | MAE(人数) | 2p 召回 | 对照（CE） |
+|:--|:--|:--|:--|:--|:--|
+| dev | — | — | — | — | 0.520 / 0.325 / 2p 0.04 |
+| db | — | — | — | — | 0.561 / 0.388 / 2p 0.19 |
+
+**D85 结果（2026-12-15，人工执行 2 条）与判定：部分有效**：
+| 口径 | overall | macro | MAE | 2p 召回 | 4p 召回 |
+|:--|:--|:--|:--|:--|:--|
+| dev ordinal | 0.570 | 0.300 | 0.673 | **0.47**（0.04→，判据 ≥0.15 大幅达标 ✓） | **0.0**（CE 0.44 ✗） |
+| db ordinal | 0.588 | 0.383 | 0.606 | **0.39**（0.19→ ✓） | 0.12（CE 0.43，−31pp ✗） |
+**解读**：累积 logit + 期望秩**精准解决 2p**（1p vs ≥2p 的最难边界被累积再平衡打开），但引入**高端秩塌缩**——稀有顶类（4p 占 4%）下期望秩几乎不出 2（dev 3p/4p 全零、db 4p −31pp）：plain 累积目标的经典"回归到序数尺度均值"病理。次判 dev macro 差 0.5pp 未达。
+**D85b 修正（CORN 式条件目标，已实现）**：任务 k 仅在 {y≥k} 子集激活、目标 1{y>k}（阈值各自再平衡）+ 连乘解码 P(y>k)=Π 条件概率（期望秩精确式）。**判据（预注册）**：dev 2p ≥0.15 且 **4p ≥0.30**（恢复 CE 的大部分）且 macro ≥0.325（不低于 CE 锚点）→ 任务侧成功，扩展 ft/pc 臂；4p 仍塌 → 任务侧受限，转模型侧相位输入。
+**D85b 命令**：
+```bash
+C="conda run -n xfi --no-capture-output python sionna_har_v2_downstream.py --head ordinal"
+CUDA_VISIBLE_DEVICES=0 $C --config configs/sionna_har_v2_dev.yaml --task pplcnt --method har_scratch --scene-mode none --run-name V2OCPPLCNT_scratch_dev
+CUDA_VISIBLE_DEVICES=1 $C --config configs/sionna_har_v2_db.yaml  --task pplcnt --method har_scratch --scene-mode none --run-name V2OCPPLCNT_scratch_db
+```
+
+**D85b 结果（2026-12-16，人工执行 2 条）：判据未达（4p 仍塌）**：
+| 口径 | overall | macro | MAE | 2p | 3p | 4p |
+|:--|:--|:--|:--|:--|:--|:--|
+| dev CORN | 0.548 | 0.306（<0.325 ✗） | 0.678 | **0.41** ✓ | 0.12 | **0.0** ✗ |
+| db CORN | **0.612**（>CE 0.561） | 0.377（−1.1pp ✗） | 0.587 | **0.36** ✓ | **0.33** ✓ | **0.06** ✗ |
+CORN 保住 2p、db 3p 恢复、db overall 反超 CE——但 **4p 依旧塌死（0.0/0.06 ≪ 0.30）**：条件分解让 4p 判别"寄生"于三个阈值全对，误差连乘、rank 到不了 4。
+**结构性发现**：CE 与序数失败模式精确互补——CE 4p 可分（0.43）但 2p 被多数类先验压死；序数 2p 可分但 4p 死。不平衡的真正结构 = **1p 占 72% 的压倒性先验 + 多人档天然 1:1:1**。
+**D85c（层级分解头，任务侧最后一变体，已实现）**：`--head hier`——头 A = 1p vs ≥2p 二分（BCE，72/28）；头 B = {2,3,4} 三分类**仅 ≥2p 窗训练**（天然 1:1:1 均衡 CE）；推理 P(multi)≥0.5 → argmax(B)+2p 否则 1p。**判据（预注册，同 D85b）**：dev 2p ≥0.15 且 4p ≥0.30 且 macro ≥0.325 → 任务侧成功（扩展 ft/pc 臂 + 判 0.5 阈值敏感性）；任一不达 → **任务侧关闭**，转模型侧相位输入。
+**D85c 命令**：
+```bash
+C="conda run -n xfi --no-capture-output python sionna_har_v2_downstream.py --head hier"
+CUDA_VISIBLE_DEVICES=0 $C --config configs/sionna_har_v2_dev.yaml --task pplcnt --method har_scratch --scene-mode none --run-name V2OHPPLCNT_scratch_dev
+CUDA_VISIBLE_DEVICES=1 $C --config configs/sionna_har_v2_db.yaml  --task pplcnt --method har_scratch --scene-mode none --run-name V2OHPPLCNT_scratch_db
+```
+
+**D85c 结果（2026-12-16，人工执行 2 条）：判据未达——任务侧关闭**：
+| 口径 | overall | macro | MAE | 2p | 3p | 4p |
+|:--|:--|:--|:--|:--|:--|:--|
+| dev hier | **0.689** | 0.281 ✗ | 0.608 | **0.0** ✗ | 0.08 | 0.11 |
+| db hier | **0.686** | **0.340** ✓ | 0.591 | **0.02** ✗ | 0.20 | 0.24（0.30 差 6pp） |
+hier 的头 A（1 vs ≥2p 边界）复现了 CE 的多数类压制（true-2p 窗 98% 被判 1p）——**该边界正是"求和阴影饱和"表示层限制所在**（与 13.12 待办 3 结论闭环）；头 B 的均衡三分类（4p 0.11–0.24）证明多人档内部可分性优于序数连乘但不及 CE 的独立原型（0.43）。
+**四个损失/架构族的 2p×4p 互补矩阵（db 口径）**：
+| 方案 | overall | macro | 2p | 4p |
+|:--|:--|:--|:--|:--|
+| CE（类频反权） | 0.561 | **0.388** | 0.19 | **0.43** |
+| plain 累积 | 0.588 | 0.383 | **0.39** | 0.12 |
+| CORN 条件 | **0.612** | 0.377 | 0.36 | 0.06 |
+| hier 分解 | 0.686 | 0.340 | 0.02 | 0.24 |
+**任务侧收束定语**：四个损失族无一同时满足 2p/4p；CE 仍是 macro 最优；CORN 是 overall/2p/3p 最优工作点（4p 牺牲）。按预注册：**任务侧（序数/层级两族）判定关闭，2p 瓶颈 = 幅度表示的"求和阴影饱和"（多径遮挡后 2p 的可分信息若存在则只在相位里）→ 唯一未试路径 = 模型侧相位输入**。工程量预估：reader 复数表示（re/im 512 通道或幅度+相位双列）、tokenizer 几何变更（预训/下游迁移链路全部重置）、pc_csi_pretrain_v2 同步——约一天实现 + 预训 2–4h + 下游矩阵。

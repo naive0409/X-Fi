@@ -47,6 +47,73 @@ class ClsHead(torch.nn.Module):
         return self.fc(self.norm(torch.mean(tokens, dim=1)))
 
 
+class OrdinalHead(torch.nn.Module):
+    "累积 logit 序数头（D85）：mean-pool → LN → Linear(dim, K−1)，输出 P(y>k) 的 logits。"
+
+    def __init__(self, dim=256, n_classes=4):
+        super().__init__()
+        self.norm = torch.nn.LayerNorm(dim)
+        self.fc = torch.nn.Linear(dim, n_classes - 1)
+        self.n_classes = n_classes
+
+    def forward(self, tokens):
+        return self.fc(self.norm(torch.mean(tokens, dim=1)))
+
+
+def ordinal_targets(labels, n_classes):
+    "label idx（0 起 = 人数−1）→ 累积二值目标 (B, K−1)：y > k。"
+    k = torch.arange(n_classes - 1, device=labels.device)
+    return (labels.unsqueeze(1) > k).float()
+
+
+def ordinal_conditional_loss(cum_logits, labels, n_classes):
+    "CORN 式条件累积损失（D85 修正）：任务 k 仅在 {y ≥ k} 子集激活，目标 = 1{y > k}。"
+    total, n_active = 0.0, 0
+    for k in range(n_classes - 1):
+        mask = labels >= k                        # 条件子集（y > k−1）
+        n = int(mask.sum())
+        if n == 0:
+            continue
+        tgt = (labels[mask] > k).float()
+        total = total + F.binary_cross_entropy_with_logits(
+            cum_logits[mask, k], tgt, reduction='sum')
+        n_active += n
+    return total / max(n_active, 1)
+
+
+def ordinal_decode(cum_logits, n_classes):
+    "条件概率连乘 → 无条件 P(y>k) → 期望秩（E[人数] = 1 + Σ_k P(人数>k)，精确）。"
+    cond = torch.sigmoid(cum_logits)              # c_k = P(y>k | y>k−1)
+    unconditional = torch.cumprod(cond, dim=1)    # P(y>k) = Π_{j≤k} c_j
+    rank = 1.0 + unconditional.sum(dim=1)
+    pred = rank.round().clamp(1, n_classes).long() - 1
+    return pred, rank
+
+
+class HierHead(torch.nn.Module):
+    "层级计数头（D85c）：A = 1p vs ≥2p 二分（BCE）；B = {2,3,4} 三分类（仅 ≥2p 窗"
+    "训练——天然 1:1:1 均衡，无多数类先验）。推理：P(multi)≥0.5 → argmax(B)+2p，否则 1p。"
+
+    def __init__(self, dim=256):
+        super().__init__()
+        self.norm = torch.nn.LayerNorm(dim)
+        self.fc_a = torch.nn.Linear(dim, 1)       # logit P(≥2p)
+        self.fc_b = torch.nn.Linear(dim, 3)       # {2p,3p,4p}
+
+    def forward(self, tokens):
+        h = self.norm(torch.mean(tokens, dim=1))
+        return self.fc_a(h), self.fc_b(h)
+
+
+def hier_decode(la, lb):
+    "la (B,) multi-logit；lb (B,3) → (pred idx, p_multi)。"
+    p_multi = torch.sigmoid(la.squeeze(1))
+    pred = torch.where(p_multi >= 0.5,
+                       lb.argmax(dim=1) + 1,               # ≥2p → 类 idx 1..3
+                       torch.zeros_like(p_multi).long())   # 1p → idx 0
+    return pred, p_multi
+
+
 def window_amp(corpus, sample_idx):
     "单窗幅度 (256,300)（stats 计算用，与 V2WindowDataset.__getitem__ 同式样含 Δ 基线）。"
     s = corpus.samples[int(sample_idx)]
@@ -114,18 +181,30 @@ def scene_tokens_for(encoder, provider, corpus, batch, device, perm=None):
 
 
 @torch.no_grad()
-def evaluate(encoder, head, loader, device, provider, corpus, eval_perm=False):
+def evaluate(encoder, head, loader, device, provider, corpus, eval_perm=False,
+             ordinal=False, hier=False):
+    "返回 (preds, labels, ranks)。ordinal/hier 时 rank = 期望/预测人数（供 MAE）。"
     encoder.eval()
     head.eval()
-    preds, labels = [], []
+    preds, labels, ranks = [], [], []
     for batch in tqdm(loader, desc='eval'):
         csi = batch['csi'].to(device)
         perm = torch.randperm(csi.size(0), device=device) if eval_perm else None
         s_tokens = scene_tokens_for(encoder, provider, corpus, batch, device, perm)
         z = encoder(csi, scene_tokens=s_tokens)
-        preds.append(head(z).argmax(dim=1).cpu().numpy())
+        out = head(z)
+        if ordinal:
+            pred, rank = ordinal_decode(out, corpus.n_classes)
+            ranks.append(rank.cpu().numpy())
+        elif hier:
+            pred, _ = hier_decode(*out)
+            ranks.append((pred.cpu().numpy() + 1).astype(float))
+        else:
+            pred = out.argmax(dim=1)
+        preds.append(pred.cpu().numpy())
         labels.append(batch['label'].numpy())
-    return np.concatenate(preds), np.concatenate(labels)
+    ranks = np.concatenate(ranks) if ranks else None
+    return np.concatenate(preds), np.concatenate(labels), ranks
 
 
 def main():
@@ -154,6 +233,11 @@ def main():
     parser.add_argument('--split', type=str, default='prod',
                         choices=['prod', 'room'],
                         help='prod=生产分层（缺省）；room=留房 loso-room（未见房间泛化）')
+    parser.add_argument('--head', type=str, default='cls',
+                        choices=['cls', 'ordinal', 'hier'],
+                        help='ordinal=累积 logit 序数回归（D85）；hier=层级计数头 '
+                             '（D85c：1p-vs-≥2p 二分 + ≥2p 窗上的均衡三分类；'
+                             '仅 pplcnt）')
     parser.add_argument('--epochs', type=int, default=None)
     parser.add_argument('--limit-train-batches', type=int, default=0)
     parser.add_argument('--run-name', type=str, default=None)
@@ -290,7 +374,21 @@ def main():
                                   cache=cache, seed=cfg['seed'])
         encoder.tokenizer.set_input_stats(mean, std)
 
-    head = ClsHead(int(mcg['dim']), corpus.n_classes).to(device)
+    ordinal = (args.head == 'ordinal')
+    hier = (args.head == 'hier')
+    if (ordinal or hier) and args.task != 'pplcnt':
+        raise SystemExit(f'--head {args.head} 仅支持 --task pplcnt')
+
+    if ordinal:
+        head = OrdinalHead(int(mcg['dim']), corpus.n_classes).to(device)
+        print(f'ordinal head (CORN 式条件目标): K−1={corpus.n_classes - 1} 个 '
+              f'P(y>k|y>k−1) 任务（阈值各自再平衡），连乘期望秩解码')
+    elif hier:
+        head = HierHead(int(mcg['dim'])).to(device)
+        print('hier head: A=1p vs ≥2p（BCE）+ B={2,3,4}（仅 ≥2p 窗 CE，天然均衡）；'
+              '推理 P(multi)≥0.5 → argmax(B)+2p')
+    else:
+        head = ClsHead(int(mcg['dim']), corpus.n_classes).to(device)
     torch.manual_seed(cfg['seed'] + 100)
     finetuning = args.method in ('har_finetune', 'har_scratch')
     stage = cfg['finetune'] if finetuning else cfg['probe']
@@ -317,14 +415,28 @@ def main():
             csi = batch['csi'].to(device)
             s_tokens = scene_tokens_for(encoder, _PROVIDER, corpus, batch, device)
             z = encoder(csi, scene_tokens=s_tokens)
-            logits = head(z)
-            loss = F.cross_entropy(logits, batch['label'].to(device),
-                                   weight=class_weights)
+            out = head(z)
+            labels_b = batch['label'].to(device)
+            if ordinal:
+                loss = ordinal_conditional_loss(out, labels_b, corpus.n_classes)
+                pred_b, _ = ordinal_decode(out, corpus.n_classes)
+            elif hier:
+                la, lb = out
+                multi = (labels_b >= 1).float()
+                loss = F.binary_cross_entropy_with_logits(la.squeeze(1), multi)
+                sel = labels_b >= 1
+                if sel.any():
+                    loss = loss + F.cross_entropy(lb[sel],
+                                                  labels_b[sel] - 1)
+                pred_b, _ = hier_decode(la, lb)
+            else:
+                loss = F.cross_entropy(out, labels_b, weight=class_weights)
+                pred_b = out.argmax(dim=1)
             optimizer.zero_grad()
             loss.backward()
             optimizer.step()
             ep_loss += loss.item()
-            correct += (logits.argmax(dim=1).cpu() == batch['label']).sum().item()
+            correct += (pred_b.cpu() == batch['label']).sum().item()
             total += len(batch['label'])
         print(f'Epoch:{epoch + 1}, train loss:{ep_loss / max(1, len(train_loader)):.4f}, '
               f'train acc:{correct / max(1, total):.3f}')
@@ -342,9 +454,12 @@ def main():
     saved = torch.load(os.path.join(run_dir, 'last.pth'), map_location=device)
     encoder.load_state_dict(saved['encoder_state'])
     head.load_state_dict(saved['head_state'])
-    preds, labels = evaluate(encoder, head, test_loader, device, _PROVIDER,
-                             corpus, eval_perm=eval_scene_perm)
+    preds, labels, ranks = evaluate(encoder, head, test_loader, device,
+                                    _PROVIDER, corpus, eval_perm=eval_scene_perm,
+                                    ordinal=ordinal, hier=hier)
     acc = float((preds == labels).mean())
+    mae = (float(np.abs(ranks - (labels + 1)).mean())
+           if ranks is not None else None)          # 期望人数 vs 真实人数
     per_class = {}
     for ci, name in enumerate(corpus.class_names):
         m = labels == ci
@@ -356,9 +471,11 @@ def main():
     for p_, l_ in zip(preds, labels):
         cm[l_, p_] += 1
     print(f'\n==== results ({args.method}, task={args.task}, '
-          f'scene_mode={scene_mode}{", eval-perm" if eval_scene_perm else ""}) ====')
+          f'scene_mode={scene_mode}{", eval-perm" if eval_scene_perm else ""}'
+          f'{"; ordinal" if ordinal else ""}{"; hier" if hier else ""}) ====')
     print(f'  overall acc {acc:.3f} | macro acc {macro:.3f} | '
-          f'majority baseline {majority:.3f}')
+          f'majority baseline {majority:.3f}'
+          + (f' | MAE(人数) {mae:.3f}' if mae is not None else ''))
     for name, a in per_class.items():
         print(f'  {name:28s} {a:.3f} (n={int(test_cnt[list(corpus.class_names).index(name)])})')
     if tb_writer is not None:
@@ -370,6 +487,8 @@ def main():
     with open(out_path, 'w') as f:
         json.dump({'run_name': run_name, 'task': args.task, 'method': args.method,
                    'pretrained': args.pretrained, 'head_arch': 'pool',
+                   'head': args.head,
+                   'mae': mae,
                    'scene_mode': scene_mode, 'eval_scene_perm': eval_scene_perm,
                    'split': args.split,
                    'pc_balanced': bool(args.pc_balanced and args.task == 'pplcnt'),
