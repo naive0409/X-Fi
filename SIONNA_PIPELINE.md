@@ -842,3 +842,49 @@ done
 - sit_down 1008 窗低于其他循环类（1764）——过渡窗相位拆分固有；fall 504 为标签纯度设计
 - SCATTER_CAL=0.02 为经验折减，如需可与实测 CSI 幅度分布做标定
 - RL 精确重定向 / LOD / jump 同 v1 待做
+
+
+## ⚡ G1：baselines_fm 基线扩产（代理模型监督，2026-12-19 交付）
+
+### 背景
+
+为"环境→空室基线代理模型"（训练机 fm_baseline）提供足量、**无材质抖动**
+的 RT 空室基线监督。规格见 `G1_SPEC_baselines_fm.md`。
+
+### 交付
+
+`sionna_har_dataset_v2/baselines_fm/`（新目录，不覆盖 baselines/）：
+- **10,800 实例 = (a) v2 400 房×2 布局孪生 800 + (b) 新房间池 1000 间×10
+  布局 10,000**（2500 库采样、排除 v2 已用 400 间——代理训练房间与下游
+  零相交）；×7 RX = **75,600 逐接收样本**（对标 ChannelFM-GT 39,900 的
+  1.9 倍；房间多样性 1000+ vs 300 = 3.3 倍）
+- npz 格式同现有 baselines/（csi/csi_spec/los_csi (7,128) c64 + tx/rx）+
+  `_paths.npz` 路径导出；`manifest.json`（settings + 逐实例 room/layout/
+  file/tx/rx/mat_jitter/twin）
+- 求解设置与 chver=4 基线逐项一致，唯一例外 **mat_jitter=0**（ITU 标称值）
+- 生成：16 分片（2 卡×8）**68 min**（RAM/加载并行化良好；先例 800 实例
+  50 min）
+
+### D85 发现（重要）：材质抖动自 v1 起从未真正生效
+
+`apply_mat_jitter` 的材质读取 `float(相对介电常数)` 对 sionna 的 drjit
+属性抛 TypeError，被 `except: pass` 静默吞掉——**v1/v2 全部基线本就是
+ITU 标称材质**。fm 孪生 csi_spec 与现有基线逐位一致（相对差 0.000）实证。
+已修复 getter（±20% 抖动实测生效），fm 口径 (1,1) no-op 守卫验证通过。
+影响：① fm 孪生组与现有 baselines/ 逐位相同（保留——目录自包含）；②
+config `mat_jitter: 0.2` 的历史语义失真已消除，未来使用真实生效；③ 生产
+CSI 与 baselines/ 无需任何重做。
+
+### 验收（G1 §5 全过）
+
+实例 10,800（≥10,800 ✓）；新池 1000 间与 v2 400 间**零相交** ✓（孪生组
+按定义=v2 400 间）；无重复 (room,layout) ✓；mat_jitter 全 0 ✓；npz 键/
+形状 ✓（RX 恒 7）；无 NaN/Inf ✓；manifest.json ✓。
+
+### 复现
+
+```bash
+CUDA_VISIBLE_DEVICES=<N> python -m sionna_gen.har_build \
+    --config sionna_gen/har_esp32_v2.yaml --phase baselines-fm \
+    --baselines-shard K/16     # 断点续跑；完成后 --phase baselines-fm-manifest
+```
