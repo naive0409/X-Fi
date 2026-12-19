@@ -38,13 +38,17 @@ from csi_jepa.pointcloud import PCSIJEPA, PatchProvider
 class ClsHead(torch.nn.Module):
     "镜像 classification_head 协议：mean-pool 全 token → LN → Linear(n_classes)。"
 
-    def __init__(self, dim=256, n_classes=10):
+    def __init__(self, dim=256, n_classes=10, link_dim=0):
         super().__init__()
+        self.link_dim = int(link_dim)
         self.norm = torch.nn.LayerNorm(dim)
-        self.fc = torch.nn.Linear(dim, n_classes)
+        self.fc = torch.nn.Linear(dim + self.link_dim, n_classes)
 
-    def forward(self, tokens):
-        return self.fc(self.norm(torch.mean(tokens, dim=1)))
+    def forward(self, tokens, link=None):
+        h = self.norm(torch.mean(tokens, dim=1))
+        if self.link_dim:
+            h = torch.cat([h, link], dim=1)
+        return self.fc(h)
 
 
 class OrdinalHead(torch.nn.Module):
@@ -182,7 +186,7 @@ def scene_tokens_for(encoder, provider, corpus, batch, device, perm=None):
 
 @torch.no_grad()
 def evaluate(encoder, head, loader, device, provider, corpus, eval_perm=False,
-             ordinal=False, hier=False):
+             ordinal=False, hier=False, link_geom=False):
     "返回 (preds, labels, ranks)。ordinal/hier 时 rank = 期望/预测人数（供 MAE）。"
     encoder.eval()
     head.eval()
@@ -192,7 +196,8 @@ def evaluate(encoder, head, loader, device, provider, corpus, eval_perm=False,
         perm = torch.randperm(csi.size(0), device=device) if eval_perm else None
         s_tokens = scene_tokens_for(encoder, provider, corpus, batch, device, perm)
         z = encoder(csi, scene_tokens=s_tokens)
-        out = head(z)
+        link = batch['link_geom'].to(device) if link_geom else None
+        out = head(z, link) if link_geom else head(z)
         if ordinal:
             pred, rank = ordinal_decode(out, corpus.n_classes)
             ranks.append(rank.cpu().numpy())
@@ -233,6 +238,14 @@ def main():
     parser.add_argument('--split', type=str, default='prod',
                         choices=['prod', 'room'],
                         help='prod=生产分层（缺省）；room=留房 loso-room（未见房间泛化）')
+    parser.add_argument('--baseline-source', type=str, default='rt',
+                        choices=['rt', 'fm'],
+                        help='fm=代理模型预测基线（可部署 Δ，D86；需先训练代理并 dump）')
+    parser.add_argument('--env-source', type=str, default='xyz',
+                        choices=['xyz', 'mat8'],
+                        help='mat8=8D 材质辐射点云条件化（D86 追加组，布局感知）')
+    parser.add_argument('--link-geom', action='store_true',
+                        help='D：tx/rx 坐标 9 维拼分类头（廉价几何探针）')
     parser.add_argument('--head', type=str, default='cls',
                         choices=['cls', 'ordinal', 'hier'],
                         help='ordinal=累积 logit 序数回归（D85）；hier=层级计数头 '
@@ -277,7 +290,10 @@ def main():
                                delta_baseline=delta_bl,
                                room_holdout=(80 if args.split == 'room' else 0),
                                input_mode=input_mode, awgn_snr_db=snr_db,
-                               pplid_base=bool(args.pplid_base and args.task == 'pplid'))
+                               pplid_base=bool(args.pplid_base and args.task == 'pplid'),
+                               baseline_source=args.baseline_source,
+                               env_source=args.env_source,
+                               link_geom=args.link_geom)
     if delta_bl:
         print('delta_baseline: 特征 = |窗 CSI − 空室基线|（已知空室先验，协议声明）')
     if input_mode == 'dev':
@@ -343,7 +359,8 @@ def main():
                        csi_time_steps=int(hcg['time_steps']),
                        csi_patch_c=int(hcg['patch_c']),
                        csi_patch_t=int(hcg['patch_t']),
-                       geo_dropout=float(mcg.get('geo_dropout', 0.0))).to(device)
+                       geo_dropout=float(mcg.get('geo_dropout', 0.0)),
+                       pc_in_dim=(8 if args.env_source == 'mat8' else 3)).to(device)
     n_transfer = n_skip = 0
     if ckpt is not None:
         own = encoder.state_dict()
@@ -368,6 +385,8 @@ def main():
                              f'{"_dev" if input_mode == "dev" else ""}'
                              f'{"_detrend" if input_mode == "detrend" else ""}'
                              f'{"_room" if args.split == "room" else ""}'
+                             f'{"_fm" if args.baseline_source == "fm" else ""}'
+                             f'{"_mat8" if args.env_source == "mat8" else ""}'
                              f'_c{corpus.chver}.npz')
         mean, std = channel_stats(corpus, tr, device,
                                   n_sub=int(dc.get('stats_subsample', 2000)),
@@ -388,7 +407,10 @@ def main():
         print('hier head: A=1p vs ≥2p（BCE）+ B={2,3,4}（仅 ≥2p 窗 CE，天然均衡）；'
               '推理 P(multi)≥0.5 → argmax(B)+2p')
     else:
-        head = ClsHead(int(mcg['dim']), corpus.n_classes).to(device)
+        head = ClsHead(int(mcg['dim']), corpus.n_classes,
+                       link_dim=(9 if args.link_geom else 0)).to(device)
+        if args.link_geom:
+            print('link_geom: [tx,rx0,rx1] 9 维拼分类头（D 探针）')
     torch.manual_seed(cfg['seed'] + 100)
     finetuning = args.method in ('har_finetune', 'har_scratch')
     stage = cfg['finetune'] if finetuning else cfg['probe']
@@ -415,7 +437,8 @@ def main():
             csi = batch['csi'].to(device)
             s_tokens = scene_tokens_for(encoder, _PROVIDER, corpus, batch, device)
             z = encoder(csi, scene_tokens=s_tokens)
-            out = head(z)
+            link = batch['link_geom'].to(device) if args.link_geom else None
+            out = head(z, link) if args.link_geom else head(z)
             labels_b = batch['label'].to(device)
             if ordinal:
                 loss = ordinal_conditional_loss(out, labels_b, corpus.n_classes)
@@ -456,7 +479,8 @@ def main():
     head.load_state_dict(saved['head_state'])
     preds, labels, ranks = evaluate(encoder, head, test_loader, device,
                                     _PROVIDER, corpus, eval_perm=eval_scene_perm,
-                                    ordinal=ordinal, hier=hier)
+                                    ordinal=ordinal, hier=hier,
+                                    link_geom=args.link_geom)
     acc = float((preds == labels).mean())
     mae = (float(np.abs(ranks - (labels + 1)).mean())
            if ranks is not None else None)          # 期望人数 vs 真实人数
@@ -493,6 +517,9 @@ def main():
                    'split': args.split,
                    'pc_balanced': bool(args.pc_balanced and args.task == 'pplcnt'),
                    'delta_baseline': delta_bl,
+                   'baseline_source': args.baseline_source,
+                   'env_source': args.env_source,
+                   'link_geom': bool(args.link_geom),
                    'input_mode': input_mode, 'snr_db': snr_db,
                    'transfer': {'tensors': n_transfer, 'skipped': n_skip},
                    'n_train': len(tr), 'n_test': len(te),

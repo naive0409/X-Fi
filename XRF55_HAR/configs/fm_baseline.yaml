@@ -1,0 +1,20 @@
+seed: 3407
+data:
+  mat_dir: ../data/har_env_pc_mat     # 材质感知点云（export_har_env_pc_mat.py 产物）
+  fm_dir: ../sionna_har_dataset_v2/baselines_fm   # 生成机扩产 RT 基线（mat_jitter=0）
+  train_frac: 0.9                     # 按房间切分（同房间两布局不跨侧）
+  batch_size: 32
+model:
+  dim: 128
+  depth: 2
+  num_heads: 4
+  ffn: 512
+optim:
+  lr: 0.0005
+  weight_decay: 0.05
+  epochs: 150
+log:
+  save_dir: ./fm_checkpoints
+_variant: "environment -> empty-room baseline surrogate (ChannelFM-GT-style transfer,\
+  D86): material point cloud (2048x6) + tx/rx tokens -> fusion transformer ->\
+  7x128 complex baseline; room-level 90/10 split; zero-control gate."

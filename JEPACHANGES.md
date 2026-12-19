@@ -223,3 +223,18 @@ PROJECT_LOG §12.4（预注册）。
 | `PROJECT_LOG.md` §13.5–13.11 | 24 条三任务矩阵（raw 全口径零负：单 seed 伪影线）→ **Δ 特征解锁**（scratch 0.139→0.589）→ loso-room（房间可交换、条件化仍零）→ **多 seed 终审：room638 +12.7pp 塌为 +0.8pp**——整线条件化无稳健增益；Δ 协议/房间可交换性/评测纪律为存活结论 |
 
 命名约定（人工指示）：`pplcnt`=people counting、`pplid`=people identification，`pc` 专指点云条件化。
+
+### 13f. ChannelFM-GT 迁移：环境→基线代理模型 + 材质点云 + 条件化信息升级（D86，2026-12-19）
+
+| 文件 | 职责 |
+|:--|:--|
+| `export_har_env_pc_mat.py`（新） | 材质感知环境点云导出：40960 点 × 6 维 (xyz+σ/ε,t)，材质经 ITU P.2040 表（已与本机 sionna 版本逐值核对）；房顶包含（代理目标 = RT 基线）；**不碰 sionna_gen**（只读 import load_ply_ascii） |
+| `csi_jepa/fm_baseline.py`（新） | FmBaselineCorpus/FmBaselineNet：环境→空室基线代理（材质点云 + tx/rx token → 融合 Transformer → 每-RX 解码 7×256 + log-RMS；房间级切分与 v2 400 间零相交） |
+| `train_fm_baseline.py`（新） | 训练/评测 CLI（NMSE/cos-sim/零对照生死门）+ 预测基线 dump（`data/fm_baseline_pred/`） |
+| `configs/fm_baseline.yaml`（新） | 代理配置（dim 128 / 2 层融合 / 房间切分 90/10） |
+| `csi_jepa/pointcloud.py`（向后兼容小改） | `build_scene_patches` 支持 D>3 列携带（bbox/距离/center_norm 仍按 xyz）；`PointPatchTokenizer` 增 `in_dim`（默认 3=旧行为）；`PCSIJEPA` 增 `pc_in_dim` |
+| `csi_jepa/sionna_har_v2_data.py`（增补） | `baseline_source {rt,fm}`（fm 读 `data/fm_baseline_pred/`）、`env_source {xyz,mat8}`（8D 材质辐射点云，条件化键升级为 (room,layout) 布局感知）、`link_geom` |
+| `sionna_har_v2_downstream.py`（增补） | `--baseline-source/--env-source/--link-geom` 旗标 + stats 缓存 `_fm`/`_mat8` 后缀 |
+| `G1_SPEC_baselines_fm.md`（新，仓库根） | 生成机交付规格：baselines_fm ≥4000 实例（v2 400 房无抖动孪生 800 + 新房间池 ≥800 房×4 布局零相交）+ manifest schema + 验收清单 |
+
+配套：PROJECT_LOG §13.16（迁移分析/设计/预注册判据/限制声明）；G1 交付前训练机可先行项 = 材质点云导出 + 追加组（mat8 条件化）/D（link-geom）四条下游（不依赖 G1）；Δ(fm) 两条与代理训练待 G1。

@@ -78,11 +78,18 @@ class SionnaHarV2Corpus:
     def __init__(self, task='har', seq_dir=SEQ_DIR, win_dir=WIN_DIR,
                  env_dir=ENV_DIR, train_frac=0.85, seed=3407, pc_balanced=False,
                  delta_baseline=False, room_holdout=0, input_mode='raw',
-                 awgn_snr_db=None, pplid_base=False):
+                 awgn_snr_db=None, pplid_base=False, baseline_source='rt',
+                 env_source='xyz', link_geom=False):
         assert task in TASKS, task
         assert input_mode in ('raw', 'dev', 'detrend'), input_mode
+        assert baseline_source in ('rt', 'fm'), baseline_source
+        assert env_source in ('xyz', 'mat8'), env_source
         self.task, self.seq_dir, self.env_dir = task, seq_dir, env_dir
         self.delta_baseline = bool(delta_baseline)   # Δcsi = 窗 − 空室基线（已知空室先验；仅诊断口径）
+        self.baseline_source = baseline_source       # 'rt'=RT 空室基线（诊断）| 'fm'=代理预测（可部署，D86）
+        self.env_source = env_source                 # 'xyz'=3D 条件化（旧）| 'mat8'=8D 材质辐射点云（D86 追加组）
+        self.link_geom = bool(link_geom)             # D：[tx,rx0,rx1] 9 维拼分类头
+        self.fm_pred_dir = os.path.join(REPO, '..', 'data', 'fm_baseline_pred')
         self.room_holdout = int(room_holdout)        # >0 = 留房划分（未见房间泛化口径）
         self.pplid_base = bool(pplid_base)           # PI 基座级标签（合并 d0/d1 抽样；剔除近重复基座）
         # 数据版本（信道装配 chver，读首个生产 meta）——channel_std 缓存名
@@ -164,7 +171,9 @@ class SionnaHarV2Corpus:
             self.samples.append({'prod': w['prod'], 't0': w['t0_frame'],
                                  'room': w['room'], 'layout': w['layout'],
                                  'label': label(w),
-                                 'key': f"scene_{w['room']}",
+                                 'key': (f"scene_{w['room']}_L{w['layout']}"
+                                         if self.env_source == 'mat8'
+                                         else f"scene_{w['room']}"),
                                  'split': 'train' if w['prod'] in self.train_prods
                                  else 'test'})
         if task == 'pplcnt' and pc_balanced:
@@ -179,10 +188,17 @@ class SionnaHarV2Corpus:
                                 or s['prod'] in keep_p]
             print('pplcnt pc_balanced: 1 人窗生产级子样 68/12 生产')
 
-        # ---- 房间/场景表（env_pc 按 room 级：布局实例共享几何）
-        self.rooms = sorted({s['room'] for s in self.samples})
-        self.scene_id = {f'scene_{r}': i for i, r in enumerate(self.rooms)}
-        self.scenes = [{'key': f'scene_{r}'} for r in self.rooms]
+        # ---- 房间/场景表（xyz：room 级共享；mat8：布局感知 (room,layout) 级）
+        if self.env_source == 'mat8':
+            pairs = sorted({(s['room'], s['layout']) for s in self.samples})
+            self.scene_id = {f'scene_{r}_L{l}': i for i, (r, l) in enumerate(pairs)}
+            self.scenes = [{'key': f'scene_{r}_L{l}', 'room': r, 'layout': l}
+                           for r, l in pairs]
+            self.rooms = sorted({r for r, _ in pairs})
+        else:
+            self.rooms = sorted({s['room'] for s in self.samples})
+            self.scene_id = {f'scene_{r}': i for i, r in enumerate(self.rooms)}
+            self.scenes = [{'key': f'scene_{r}'} for r in self.rooms]
         n_tr = sum(1 for s in self.samples if s['split'] == 'train')
         mode = f'loso-room {self.room_holdout} 间留出' if self.room_holdout > 0 \
             else f'生产分层 {len(self.train_prods)}/{len(self.test_prods)}'
@@ -201,17 +217,48 @@ class SionnaHarV2Corpus:
         return tr, te
 
     def scene_env_points(self, scene_idx):
-        "房间点云：xyz_fps 优先（pc_data.scene_env_points 同约定）。"
-        path = os.path.join(self.env_dir,
-                            self.scenes[scene_idx]['key'] + '.npz')
+        "场景点云：xyz=房间 3D（xyz_fps 优先）；mat8=8D 材质辐射点云（D86 追加组）。"
+        sc = self.scenes[scene_idx]
+        if self.env_source == 'mat8':
+            room, layout = sc['room'], sc['layout']
+            path = os.path.join(REPO, '..', 'data', 'har_env_pc_mat',
+                                f'scene_{room}.npz')
+            with np.load(path) as f:
+                pts = np.asarray(f['xyz_mat_fps'], dtype=np.float32)   # (2048,6)
+            b = self._fm_geometry(room, layout)                        # tx (3,), rx (7,3)
+            # ChannelFM-GT 式辐射强度（Eq.2 逐点形式）：水平距收发节点 ≤R_h 处取节点高度
+            R_H, z_tx, z_rx = 5.0, float(b['tx'][2]), float(b['rx'][0][2])
+            i_tx = np.where(np.hypot(pts[:, 0] - b['tx'][0],
+                                     pts[:, 1] - b['tx'][1]) <= R_H, z_tx, 0.0)
+            i_rx = np.where(np.hypot(pts[:, 0] - b['rx'][0][0],
+                                     pts[:, 1] - b['rx'][0][1]) <= R_H, z_rx, 0.0)
+            return np.concatenate([pts, i_tx[:, None], i_rx[:, None]],
+                                  axis=1).astype(np.float32)           # (2048,8)
+        path = os.path.join(self.env_dir, sc['key'] + '.npz')
         with np.load(path) as f:
             return np.asarray(f['xyz_fps'] if 'xyz_fps' in f.files else f['xyz'],
                               dtype=np.float32)
 
-    def baseline_csi(self, room, layout):
-        "空室基线 (7,128) c64（baselines/room<r>_L<l>.npz['csi']，含漫散射口径）。"
+    def _fm_geometry(self, room, layout):
+        "RT 基线实例的收发坐标（几何量，与基线来源无关）。"
         path = os.path.join(os.path.dirname(self.seq_dir), 'baselines',
                             f'room{room}_L{layout}.npz')
+        with np.load(path) as f:
+            return {'tx': np.asarray(f['tx'], dtype=np.float64),
+                    'rx': np.asarray(f['rx'], dtype=np.float64)}
+
+    def link_geom_vec(self, room, layout):
+        "D：[tx(3), rx0(3), rx1(3)] 原始米制 9 维（分类头侧归一化由头部/卷积处理）。"
+        g = self._fm_geometry(room, layout)
+        return np.concatenate([g['tx'], g['rx'][0], g['rx'][1]]).astype(np.float32)
+
+    def baseline_csi(self, room, layout):
+        "空室基线 (7,128) c64：rt=RT 求解（诊断）；fm=代理预测（可部署，D86）。"
+        if self.baseline_source == 'fm':
+            path = os.path.join(self.fm_pred_dir, f'room{room}_L{layout}.npz')
+        else:
+            path = os.path.join(os.path.dirname(self.seq_dir), 'baselines',
+                                f'room{room}_L{layout}.npz')
         with np.load(path) as f:
             return np.asarray(f['csi'])
 
@@ -269,13 +316,19 @@ class V2WindowDataset(torch.utils.data.Dataset):
                 'label': s['label'],
                 'scenario': self.corpus.scene_id[s['key']],
                 'scene_key': s['key'],
-                'prod': s['prod'], 't0': s['t0']}
+                'prod': s['prod'], 't0': s['t0'],
+                **({'link_geom': self.corpus.link_geom_vec(s['room'], s['layout'])}
+                   if self.corpus.link_geom else {})}
 
 
 def sionna_har_v2_collate(batch):
     "原值堆叠（陷阱 9）。csi (B,256,300) float32。"
-    return {'csi': torch.FloatTensor(np.stack([b['csi'] for b in batch])),
-            'label': torch.LongTensor([b['label'] for b in batch]),
-            'scenario': torch.LongTensor([b['scenario'] for b in batch]),
-            'scene_key': [b['scene_key'] for b in batch],
-            'prod': torch.LongTensor([b['prod'] for b in batch])}
+    out = {'csi': torch.FloatTensor(np.stack([b['csi'] for b in batch])),
+           'label': torch.LongTensor([b['label'] for b in batch]),
+           'scenario': torch.LongTensor([b['scenario'] for b in batch]),
+           'scene_key': [b['scene_key'] for b in batch],
+           'prod': torch.LongTensor([b['prod'] for b in batch])}
+    if 'link_geom' in batch[0]:
+        out['link_geom'] = torch.FloatTensor(np.stack([b['link_geom']
+                                                       for b in batch]))
+    return out

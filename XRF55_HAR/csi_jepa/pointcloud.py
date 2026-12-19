@@ -30,31 +30,35 @@ from jepa_modules import PreLNBlock
 
 # ---------------------------------------------------------------- patch 预计算
 def build_scene_patches(xyz, n_patches=64, patch_size=32, seed=3407):
-    """(N,3) 点云 -> dict(centers (K,3), patches (K,S,3), center_norm (K,3))。
+    """(N,D≥3) 点云 -> dict(centers (K,3), patches (K,S,D), center_norm (K,3))。
 
     FPS 选中心（确定性首点 = 距质心最远点，避免逐场景随机）、kNN 分组、中心坐标
-    按点云 bbox 归一化到 [-1,1]（跨场景共享同一编码空间）。numpy 预计算、
-    场景级缓存（点云是静态量，与 DLocRasterBuilder 同模式）。"""
+    按 bbox 归一化到 [-1,1]（跨场景共享同一编码空间）。numpy 预计算、
+    场景级缓存（点云是静态量，与 DLocRasterBuilder 同模式）。
+    D=3 为 xyz（原协议）；D>3 时附加列（如材质 σ/ε/t、辐射强度）随 patch 内容
+    携带，bbox/距离/center_norm 仍只按 xyz 列计算（位置语义不变）。"""
     xyz = np.asarray(xyz, dtype=np.float64)
-    lo, hi = xyz.min(axis=0), xyz.max(axis=0)
+    assert xyz.ndim == 2 and xyz.shape[1] >= 3, xyz.shape
+    geo = xyz[:, :3]                                   # 位置语义列
+    lo, hi = geo.min(axis=0), geo.max(axis=0)
     span = np.maximum(hi - lo, 1e-6)
     n = len(xyz)
     k = min(n_patches, n)
 
     # FPS：首点 = 距质心最远（确定性、无 rng）
-    c0 = int(np.argmax(np.linalg.norm(xyz - xyz.mean(axis=0), axis=1)))
+    c0 = int(np.argmax(np.linalg.norm(geo - geo.mean(axis=0), axis=1)))
     sel = np.empty(k, dtype=np.int64)
     sel[0] = c0
-    dist = np.linalg.norm(xyz - xyz[c0], axis=1)
+    dist = np.linalg.norm(geo - geo[c0], axis=1)
     for i in range(1, k):
         j = int(np.argmax(dist))
         sel[i] = j
-        dist = np.minimum(dist, np.linalg.norm(xyz - xyz[j], axis=1))
-    centers = xyz[sel]
+        dist = np.minimum(dist, np.linalg.norm(geo - geo[j], axis=1))
+    centers = geo[sel]
     # kNN 分组：每中心取 patch_size 近邻（含中心自身；点数 < patch_size 时循环补）
-    d2 = ((xyz[None, :, :] - centers[:, None, :]) ** 2).sum(-1)     # (K, N)
+    d2 = ((geo[None, :, :] - centers[:, None, :]) ** 2).sum(-1)     # (K, N)
     idx = np.argsort(d2, axis=1)[:, :patch_size]
-    patches = xyz[idx]                                              # (K, S, 3)
+    patches = xyz[idx]                                              # (K, S, D)
     center_norm = (2.0 * (centers - lo) / span - 1.0)               # [-1,1]^3
     return {'centers': centers.astype(np.float32),
             'patches': patches.astype(np.float32),
@@ -78,21 +82,29 @@ class PatchProvider:
 
 # ---------------------------------------------------------------- 模型件
 class PointPatchTokenizer(nn.Module):
-    """patch (K,S,3) -> token (K,dim)：Mini-PointNet + 度量式位置编码。"""
+    """patch (K,S,D) -> token (K,dim)：Mini-PointNet + 度量式位置编码。
+    D=3 为原协议（xyz）；D>3 时附加列（材质/辐射强度）经 in_dim 进入 patch 内容。"""
 
-    def __init__(self, dim=256, geo_dropout=0.0):
+    def __init__(self, dim=256, geo_dropout=0.0, in_dim=3):
         super().__init__()
         self.geo_dropout = float(geo_dropout)
+        self.in_dim = int(in_dim)
         self.pnet = nn.Sequential(
-            nn.Linear(3, 64), nn.GELU(), nn.Linear(64, dim))     # Mini-PointNet
+            nn.Linear(in_dim, 64), nn.GELU(), nn.Linear(64, dim))   # Mini-PointNet
         self.pos_mlp = nn.Sequential(
             nn.Linear(3, dim), nn.GELU(), nn.Linear(dim, dim))   # 度量式 pos（Sonata
             # 几何 dropout 的作用点：训练期把 center_norm 置零 -> pos 退化为纯偏置）
         self.norm_out = nn.LayerNorm(dim)
 
     def forward(self, patches, center_norm):
-        # patches (B,K,S,3) 绝对坐标；center_norm (B,K,3) 已归一化
-        rel = patches - center_norm.unsqueeze(2)                 # patch 内局部坐标
+        # patches (B,K,S,D) 绝对坐标；center_norm (B,K,3) 已归一化。
+        # 局部坐标 = xyz 列减中心；D>3 附加列（材质/辐射强度）直通——
+        # 位置语义只在 xyz 上
+        if patches.shape[-1] > 3:
+            rel = torch.cat([patches[..., :3] - center_norm.unsqueeze(2),
+                             patches[..., 3:]], dim=-1)
+        else:
+            rel = patches - center_norm.unsqueeze(2)             # patch 内局部坐标
         h = self.pnet(rel).max(dim=2).values                     # (B,K,dim)
         cn = center_norm
         if self.training and self.geo_dropout > 0:
@@ -168,10 +180,11 @@ class PCSIJEPA(nn.Module):
     def __init__(self, dim=256, depth=8, num_heads=4, ffn_dim=1024, dropout=0.0,
                  scene_mode='pc', n_scenarios=8, n_patches=64, csi_channels=2,
                  csi_time_steps=256, csi_patch_c=None, csi_patch_t=32,
-                 geo_dropout=0.0):
+                 geo_dropout=0.0, pc_in_dim=3):
         """csi_patch_c/patch_t：CSI token 化 patch（缺省 = 全通道 × 32 → sionna
         grid (1,8)；room638 HAR：channels=90/time=1600/patch(30,100) → grid
-        (3,16)=48 token，每 token = 一条 RX × 100 包（~0.22s））。"""
+        (3,16)=48 token，每 token = 一条 RX × 100 包（~0.22s））。pc_in_dim：
+        点云 patch 特征维度（3=xyz 原协议；8=ChannelFM-GT 式 xyz+材质+辐射强度）。"""
         super().__init__()
         assert scene_mode in ('pc', 'onehot', 'none')
         self.scene_mode = scene_mode
@@ -180,7 +193,7 @@ class PCSIJEPA(nn.Module):
                                       patch_c=patch_c, patch_t=csi_patch_t, dim=dim,
                                       input_norm='channel_std')
         if scene_mode == 'pc':
-            self.patch_net = PointPatchTokenizer(dim, geo_dropout)
+            self.patch_net = PointPatchTokenizer(dim, geo_dropout, in_dim=pc_in_dim)
             self.scene = None
         elif scene_mode == 'onehot':
             self.patch_net = None
