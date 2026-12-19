@@ -854,6 +854,156 @@ def run_production(spec, cfg, characters, verbose=True):
 
 
 # ---------------------------------------------------------------- 阶段入口
+# ------------------------------------------------- G1 baselines_fm（代理基线扩产）
+def fm_out_dir(cfg):
+    return os.path.join(cfg.out_root, getattr(cfg, 'fm_out_dir', 'baselines_fm'))
+
+
+def fm_baseline_path(cfg, room, layout):
+    return os.path.join(fm_out_dir(cfg), f'room{room}_L{layout}.npz')
+
+
+def v2_rooms_set(cfg):
+    "v2 已用房间集合（productions meta 的 room 字段；代理/下游零相交的核心）。"
+    rooms = set()
+    for p in glob.glob(os.path.join(cfg.out_root, 'productions', 'prod_*',
+                                    'meta.json')):
+        try:
+            with open(p) as f:
+                rooms.add(int(json.load(f)['room']))
+        except Exception:
+            pass
+    return rooms
+
+
+def fm_layout_of(cfg, inst, meta):
+    "fm 基线布局：收发高度同款确定性抽样；材质 fm_mat_jitter（本批 0 → ITU 标称）。"
+    rng = np.random.RandomState(cfg.seed_base * 6151
+                                + inst['room'] * 31 + inst['layout'])
+    lay = device_layout(meta, rng)
+    jm = float(getattr(cfg, 'fm_mat_jitter', 0.0))
+    lay['mat_jitter'] = {k: (1.0 + jm * 0.0, 1.0 + jm * 0.0)
+                         for k in ('concrete', 'brick', 'wood', 'glass',
+                                   'metal', 'plaster')}   # jm=0 → 恒 (1,1)
+    return lay
+
+
+def fm_instances(cfg):
+    "G1 实例清单：(a) v2 400 房×2 布局孪生 + (b) 新房间池×fm_layouts。"
+    v2r = v2_rooms_set(cfg)
+    pool = [r for r in available_rooms(cfg) if r not in v2r]
+    rng = np.random.RandomState(cfg.seed_base * 7919 + 101)
+    fm_rooms = sorted(int(r) for r in
+                      rng.permutation(pool)[:int(getattr(cfg, 'fm_n_rooms',
+                                                         1000))])
+    insts = []
+    for r in sorted(v2r):
+        for l in range(2):                       # 孪生：与现有 baselines 同集
+            insts.append({'room': int(r), 'layout': int(l), 'twin': True})
+    for r in fm_rooms:
+        for l in range(int(getattr(cfg, 'fm_layouts', 10))):
+            insts.append({'room': int(r), 'layout': int(l), 'twin': False})
+    return insts, sorted(v2r), fm_rooms
+
+
+def phase_baselines_fm(cfg, shard=None, limit=None):
+    """G1 baselines_fm：无材质抖动空室基线扩产（主解 + specular + LOS 差分 +
+    路径导出；求解设置与 chver=4 现有基线逐项一致，唯一例外 mat_jitter=0）。"""
+    insts, v2r, fm_rooms = fm_instances(cfg)
+    if shard is not None:
+        k, n_shard = shard
+        insts = [i for idx, i in enumerate(insts) if idx % n_shard == k]
+    if limit:
+        insts = insts[:limit]
+    out_dir = fm_out_dir(cfg)
+    os.makedirs(out_dir, exist_ok=True)
+    print(f'[fm] 实例 {len(insts)}（孪生 v2 房 {len(v2r)} 间 × 2 + 新池 '
+          f'{len(fm_rooms)} 间 × {cfg.fm_layouts}），输出 {out_dir}，'
+          f'mat_jitter={cfg.fm_mat_jitter}', flush=True)
+    t_all = time.perf_counter()
+    recs = []
+    n_fail = 0
+    for n_done, inst in enumerate(insts):
+        fpath = fm_baseline_path(cfg, inst['room'], inst['layout'])
+        if os.path.exists(fpath):
+            continue
+        try:
+            scene_dir = os.path.join(cfg.scene_root, f"scene_{inst['room']}")
+            with open(os.path.join(scene_dir, 'metadata.json')) as f:
+                meta = json.load(f)
+            lay = fm_layout_of(cfg, inst, meta)
+            scene_xml = os.path.join(scene_dir, 'scene.xml')
+            res = baseline_solve(scene_xml, lay, out_dir, sps=cfg.baseline_sps,
+                                 mat_jitter=lay['mat_jitter'], verbose=False)
+            pres = baseline_paths_solve(scene_xml, lay, out_dir,
+                                        sps=cfg.baseline_sps,
+                                        mat_jitter=lay['mat_jitter'],
+                                        verbose=False)
+        except Exception as ex:
+            # 单实例崩溃不丢整片（重跑同命令自动补；OOM 交给调度消化）
+            print(f'[fm fail] room{inst["room"]}_L{inst["layout"]}: {ex!r:.100}',
+                  flush=True)
+            n_fail += 1
+            continue
+        np.savez_compressed(fpath, csi=res['csi'], csi_spec=res['csi_spec'],
+                            los_csi=res['los_csi'], tx=np.asarray(lay['tx']),
+                            rx=np.asarray(lay['rx']))
+        np.savez_compressed(fpath.replace('.npz', '_paths.npz'), a=pres['a'],
+                            tau=pres['tau'], vert=pres['vert'])
+        recs.append({'room': int(inst['room']), 'layout': int(inst['layout']),
+                     'file': os.path.basename(fpath),
+                     'tx': [float(x) for x in lay['tx']],
+                     'rx': [[float(x) for x in r] for r in lay['rx']],
+                     'mat_jitter': float(cfg.fm_mat_jitter),
+                     'twin': bool(inst['twin'])})
+        if (n_done + 1) % 20 == 0:
+            rate = (n_done + 1) / max(time.perf_counter() - t_all, 1) * 3600
+            print(f'[fm shard{shard}] {n_done + 1}/{len(insts)}'
+                  f'（{(time.perf_counter() - t_all) / 3600:.2f} h，'
+                  f'≈{rate:.0f} 实例/h）', flush=True)
+    mpath = os.path.join(out_dir, f'manifest_shard{shard}.json'
+                         if shard is not None
+                         else os.path.join(out_dir, 'manifest_shard0.json'))
+    with open(mpath, 'w') as f:
+        json.dump(recs, f, ensure_ascii=False)
+    print(f'[fm shard{shard}] 完成：新建 {len(recs)}/{len(insts)}'
+          f'（异常 {n_fail}），'
+          f'耗时 {(time.perf_counter() - t_all) / 3600:.2f} h', flush=True)
+
+
+def merge_fm_manifest(cfg):
+    "合并分片 manifest → manifest.json + 验收统计（G1 §5）。"
+    out_dir = fm_out_dir(cfg)
+    insts = []
+    for p in sorted(glob.glob(os.path.join(out_dir, 'manifest_shard*.json'))):
+        with open(p) as f:
+            insts += json.load(f)
+    seen, uniq = set(), []
+    for r in insts:
+        key = (r['room'], r['layout'])
+        if key not in seen:
+            seen.add(key)
+            uniq.append(r)
+    settings = {'fc_hz': 2.452e9, 'n_subcarriers': 128,
+                'delta_f_hz': 312.5e3, 'max_depth': 3,
+                'samples_per_src': 1000000,
+                'scattering_coefficient': 0.4, 'mat_jitter': 0.0,
+                'n_rx': '6-8（墙位候选剔除距 TX<2m）',
+                'solver': 'sionna-rt PathSolver deterministic',
+                'rt_seed': 20261128, 'baseline_seed': 20261128}
+    with open(os.path.join(out_dir, 'manifest.json'), 'w') as f:
+        json.dump({'settings': settings, 'instances': uniq}, f,
+                  ensure_ascii=False, indent=1)
+    rooms = sorted({r['room'] for r in uniq})
+    v2r = v2_rooms_set(cfg)
+    twins = sum(1 for r in uniq if r.get('twin'))
+    print(f'manifest.json: {len(uniq)} 实例（孪生 {twins}） | 房间 {len(rooms)} | '
+          f'与 v2 相交 {len(set(rooms) & v2r)} | 重复 (room,layout) '
+          f'{len(insts) - len(uniq)} | mat_jitter 全 0: '
+          f'{all(r["mat_jitter"] == 0.0 for r in uniq)}')
+    return uniq
+
+
 def phase_baselines_paths(cfg, limit=None, shard=None):
     "逐路径导出 solve（多径遮挡用；specular-only，与 csi_spec 同种子同设置）。"
     insts = room_instances(cfg)
@@ -980,6 +1130,7 @@ def main():
     ap.add_argument('--config', default=None)
     ap.add_argument('--plan', action='store_true')
     ap.add_argument('--phase', choices=['baselines', 'baselines-paths',
+                                        'baselines-fm', 'baselines-fm-manifest',
                                         'produce'], default=None)
     ap.add_argument('--worker', type=int, default=None)
     ap.add_argument('--baselines-shard', default=None, metavar='K/N',
@@ -1010,6 +1161,14 @@ def main():
             k, n = args.baselines_shard.split('/')
             shard = (int(k), int(n))
         phase_baselines_paths(cfg, limit=args.limit, shard=shard)
+    elif args.phase == 'baselines-fm':
+        shard = None
+        if args.baselines_shard:
+            k, n = args.baselines_shard.split('/')
+            shard = (int(k), int(n))
+        phase_baselines_fm(cfg, shard=shard, limit=args.limit)
+    elif args.phase == 'baselines-fm-manifest':
+        merge_fm_manifest(cfg)
     elif args.phase == 'produce':
         phase_produce(cfg, worker=args.worker, limit=args.limit,
                       verbose=args.verbose)

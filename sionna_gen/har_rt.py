@@ -206,10 +206,17 @@ def apply_mat_jitter(scene, jitter):
             continue
         for key, (fe, fs) in jitter.items():
             if key in low:
+                if abs(fe - 1.0) < 1e-12 and abs(fs - 1.0) < 1e-12:
+                    break                      # 因子恒 1（mat_jitter=0）→ 严格 no-op（G1）
                 try:
-                    mat.relative_permittivity = (float(mat.relative_permittivity)
-                                                 * fe)
-                    mat.conductivity = float(mat.conductivity) * fs
+                    # drjit 属性读数需 np.asarray 转换（直接 float() 会
+                    # TypeError → 曾被 except 静默吞掉：材质抖动从未生效，
+                    # D85 发现——现有全部基线本就是 ITU 标称材质）
+                    eps = float(np.asarray(mat.relative_permittivity)
+                                .ravel()[0])
+                    sig = float(np.asarray(mat.conductivity).ravel()[0])
+                    mat.relative_permittivity = eps * fe
+                    mat.conductivity = sig * fs
                     touched.append(k)
                 except Exception:
                     pass

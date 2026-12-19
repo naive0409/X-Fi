@@ -189,6 +189,11 @@ class HarGenConfig:
     #                                           D83b：CAL RT 锚定 0.0026 + 多径
     #                                           遮挡；递增触发全量 CSI 重做）
     workers: int = 12                           # LPT 分配进程数（plan 时使用）
+    # G1 baselines_fm：代理模型基线扩产（无材质抖动空室基线；与生产 CSI 独立）
+    fm_n_rooms: int = 1000                      # 新房间池（2500 库排除 v2 已用 400 间）
+    fm_layouts: int = 10                        # 新池每房间布局数
+    fm_mat_jitter: float = 0.0                  # fm 基线材质抖动（一律 0——ITU 标称值）
+    fm_out_dir: str = 'baselines_fm'            # 输出目录（out_root 下；不覆盖 baselines/）
 
 
 def load_har_config(path=None):
