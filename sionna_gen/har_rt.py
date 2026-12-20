@@ -112,44 +112,60 @@ def solver_kw(diffuse=False, sps=1_000_000):
 
 
 def _cir_to_csi(paths, n_rx, freqs, ula=1):
-    """CIR -> 频域 CSI。ula=1 返回 (n_rx, F)；ula>1 返回 (n_rx, ula, F)
-    （synthetic_array：tau 无天线维，a 有——阵列响应用解析相位）。"""
+    """CIR -> 频域 CSI。ula=1 返回 (n_rx, F)；ula>1 返回 (n_rx, ula, F)。
+
+    cir 输出布局跨调用不定（主解 (n_rx,ula,P[,1])、spec 解 (n_rx,P) 实测）
+    ——按 size+tau 一致性归一。性能：按 (rx,ant) 幅度剪枝（保留 ≥max×1e-3
+    或 top 4000 径）后逐 (rx,ant) 做频域转换——v3 (7,4,256SC×~2.8万径)
+    全展开 ≈ 2 亿复元素 exp，单线程 ~2 min/实例（D89c 实测瓶颈）。"""
     a, tau = paths.cir(normalize_delays=False, out_type='numpy')
     a = np.asarray(a)
     if a.ndim == 6:
         a = a[..., 0]
     tau = np.asarray(tau).ravel()
     a = np.asarray(a).ravel()
-    # cir 输出布局跨调用不定（主解 (n_rx,ula,P[,1])、spec 解 (n_rx,P) 实测）：
-    # 候选布局 + tau 尺寸一致性消歧
+    n_ula = int(ula)
+    # 布局归一（候选 + tau 一致性消歧）
     cands = []
-    if a.size % (n_rx * int(ula)) == 0:
-        cands.append((n_rx, int(ula), a.size // (n_rx * int(ula))))
+    if a.size % (n_rx * n_ula) == 0:
+        cands.append((n_rx, n_ula, a.size // (n_rx * n_ula)))
     if a.size % n_rx == 0:
         cands.append((n_rx, 1, a.size // n_rx))
     chosen = None
     for shp in cands:
         n_el = shp[0] * shp[1] * shp[2]
-        if tau.size in (n_el, shp[0] * shp[2] * int(ula), shp[0] * shp[2]):
+        if tau.size in (n_el, shp[0] * shp[2] * n_ula, shp[0] * shp[2]):
             chosen = shp
             break
     if chosen is None:
-        chosen = cands[-1]                        # 兜底
-    a = a.reshape(chosen)
-    if tau.size == a.size:
-        tau = tau.reshape(a.shape)
-    elif tau.size == a.shape[0] * a.shape[2]:
-        tau = tau.reshape(a.shape[0], 1, a.shape[2])
-    elif tau.size == a.shape[0] * a.shape[2] * int(ula):
-        tau = tau.reshape(a.shape[0], int(ula), a.shape[2])
+        chosen = cands[-1]
+    A = a.reshape(chosen).astype(np.complex64)          # (n_rx, ula, P)
+    if tau.size == chosen[0] * chosen[1] * chosen[2]:
+        T = tau.reshape(chosen)                       # 逐天线 tau
     else:
-        tau = tau.reshape(a.shape[0], 1, a.shape[2])
-    ph = np.exp(-2j * np.pi * freqs[None, None, None, :]
-                * tau[..., None])                 # (n_rx, ula, P, F)
-    csi = (a[..., None] * ph).sum(axis=2)         # (n_rx, ula, F)
-    if int(ula) == 1:
+        T = tau.reshape(chosen[0], 1, chosen[2])      # 阵列级 tau
+    freqs = np.asarray(freqs, dtype=np.float32)
+    csi = np.zeros((chosen[0], chosen[1], len(freqs)), dtype=np.complex64)
+    for rx in range(chosen[0]):
+        for ant in range(chosen[1]):
+            av = A[rx, 0 if A.shape[1] == 1 else ant]
+            mx = np.abs(av).max()
+            if mx <= 0:
+                continue
+            keep = np.abs(av) >= max(mx * 1e-3, 1e-30)
+            if keep.sum() > 4000:
+                idx = np.argsort(np.abs(av[keep]))[-4000:]
+                keep_idx = np.where(keep)[0][idx]
+                keep = np.zeros_like(keep)
+                keep[keep_idx] = True
+            av = av[keep]
+            tv = T[rx, 0 if T.shape[1] == 1 else ant][keep]
+            ph = np.exp((-2j * np.pi *
+                         np.outer(tv, freqs)).astype(np.complex64))
+            csi[rx, ant] = (av[:, None].astype(np.complex64) * ph).sum(axis=0)
+    if n_ula == 1:
         csi = csi[:, 0, :]
-    return csi.astype(np.complex64)
+    return csi
 
 
 _HUMAN_MAT_ID = 'mat-itu_wood_human'
@@ -263,6 +279,7 @@ def apply_mat_jitter(scene, jitter):
                     pass
                 break
     return touched
+
 
 
 def baseline_solve(room_xml, layout, out_dir, sps=1_000_000, seed=RT_SEED,
