@@ -921,7 +921,7 @@ def fm_instances(cfg):
 def phase_baselines_fm(cfg, shard=None, limit=None):
     """G1 baselines_fm：无材质抖动空室基线扩产（主解 + specular + LOS 差分 +
     路径导出；求解设置与 chver=4 现有基线逐项一致，唯一例外 mat_jitter=0）。"""
-    insts, v2r, fm_rooms = fm_instances(cfg)
+    insts, twin_rooms, fm_rooms = fm_instances(cfg)
     if shard is not None:
         k, n_shard = shard
         insts = [i for idx, i in enumerate(insts) if idx % n_shard == k]
@@ -930,8 +930,7 @@ def phase_baselines_fm(cfg, shard=None, limit=None):
     out_dir = fm_out_dir(cfg)
     os.makedirs(out_dir, exist_ok=True)
     print(f'[fm] 实例 {len(insts)}（孪生 {len(twin_rooms)} 间 × 2 + 新池 '
-          f'{len(fm_rooms)} 间 × {cfg.fm_layouts}，零相交已排除 '
-          f'{len(exclude)} 间），输出 {out_dir}，'
+          f'{len(fm_rooms)} 间 × {cfg.fm_layouts}），输出 {out_dir}，'
           f'mat_jitter={cfg.fm_mat_jitter}', flush=True)
     t_all = time.perf_counter()
     recs = []
