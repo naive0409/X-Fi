@@ -946,11 +946,15 @@ def phase_baselines_fm(cfg, shard=None, limit=None):
             lay = fm_layout_of(cfg, inst, meta)
             scene_xml = os.path.join(scene_dir, 'scene.xml')
             res = baseline_solve(scene_xml, lay, out_dir, sps=cfg.baseline_sps,
-                                 mat_jitter=lay['mat_jitter'], verbose=False)
+                                 mat_jitter=lay['mat_jitter'], verbose=False,
+                                 fc_hz=cfg.rf_fc_hz, n_sub=cfg.rf_n_sub,
+                                 ula=cfg.rf_ula)
             pres = baseline_paths_solve(scene_xml, lay, out_dir,
                                         sps=cfg.baseline_sps,
                                         mat_jitter=lay['mat_jitter'],
-                                        verbose=False)
+                                        verbose=False,
+                                        fc_hz=cfg.rf_fc_hz,
+                                        n_sub=cfg.rf_n_sub, ula=cfg.rf_ula)
         except Exception as ex:
             # 单实例崩溃不丢整片（重跑同命令自动补；OOM 交给调度消化）
             print(f'[fm fail] room{inst["room"]}_L{inst["layout"]}: {ex!r:.100}',
