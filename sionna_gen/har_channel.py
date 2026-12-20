@@ -95,22 +95,50 @@ def scatter_csi(tx, rx, body_points, freqs, gamma0=BODY_REFLECT_COEFF,
     return (amp * ph).sum(axis=1)
 
 
+def patch_diffuse_csi(tx, rx, body_points, freqs, a_body=BODY_AREA_M2,
+                      cal_d=8e-4, seed=20261220):
+    """运动相干逐体漫散射（阶段 0b 验证安全：确定性逐面片相位，延迟谱主导、
+    时间相干且随体速度单调衰减——D84b 探针）。
+
+    与 scatter_csi 同路损律（γ·A_p/(d1·d2)），区别：各向同性（无镜面
+    折返角因子）+ 逐面片确定性相位 φ_k（模拟粗糙表面漫散射，面片跨帧
+    相位连贯）。cal_d subordinate 于 specular 定标（默认 ≈0.3×）。"""
+    tx = np.asarray(tx[:3], dtype=np.float64)
+    rx = np.asarray(rx[:3], dtype=np.float64)
+    P = np.asarray(body_points, dtype=np.float64)          # (T,K,3)
+    freqs = np.asarray(freqs, dtype=np.float64)
+    K = P.shape[1]
+    a_p = (a_body * cal_d / max(SCATTER_CAL, 1e-12)) / max(K, 1)
+    phi = np.random.RandomState(seed).uniform(0, 2 * np.pi, K)
+    d1 = np.linalg.norm(P - tx[None, None, :], axis=-1)    # (T,K)
+    d2 = np.linalg.norm(P - rx[None, None, :], axis=-1)
+    tau = (d1 + d2) / C_LIGHT
+    amp = a_p / np.maximum(d1 * d2, 1e-6)                  # (T,K)
+    ph = (np.exp(-2j * np.pi * freqs[None, None, :] * tau[..., None])
+          * np.exp(1j * phi)[None, :, None])               # (T,K,F)
+    return (amp[..., None] * ph).sum(axis=1)
+
+
 def body_channel_model(tx, rx, body_points, freqs, los_csi=None,
                        block_db=LOS_BLOCKAGE_DB,
                        gamma0=BODY_REFLECT_COEFF, a_body=BODY_AREA_M2,
-                       cal=SCATTER_CAL):
+                       cal=SCATTER_CAL, body_fidelity='off', cal_d=8e-4):
     """逐帧人体扰动 (T,F)，叠加到空室基线。按 RX 独立调用。
 
     body_points: (T,K,3) 世界系人体表面点（har_bake 输出 body_points.npy）
     los_csi: (F,) 该 RX 空室直射径 CSI（har_rt.baseline_solve 差分提取）。
              None 时退化为对单位幅度直射径衰减（仅供对齐实验）。
-    a_body: 有效轮廓面积（按身份体型缩放，har_build 传入）。"""
+    a_body: 有效轮廓面积（按身份体型缩放，har_build 传入）。
+    body_fidelity: 'off'（chver4 口径）| 'patch_diffuse'（v3：+运动相干
+             逐体漫散射，阶段 0b 验证）。"""
     freqs = np.asarray(freqs, dtype=np.float64)
     atten = los_blockage_series(tx, rx, body_points, block_db)
     los_ref = (np.asarray(los_csi, dtype=np.complex128) if los_csi is not None
                else np.ones(len(freqs), dtype=np.complex128))
     pert = np.outer(atten - 1.0, los_ref)
     pert += scatter_csi(tx, rx, body_points, freqs, gamma0, a_body, cal)
+    if body_fidelity == 'patch_diffuse':
+        pert += patch_diffuse_csi(tx, rx, body_points, freqs, a_body, cal_d)
     return pert
 
 

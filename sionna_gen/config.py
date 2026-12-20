@@ -194,6 +194,12 @@ class HarGenConfig:
     fm_layouts: int = 10                        # 新池每房间布局数
     fm_mat_jitter: float = 0.0                  # fm 基线材质抖动（一律 0——ITU 标称值）
     fm_out_dir: str = 'baselines_fm'            # 输出目录（out_root 下；不覆盖 baselines/）
+    # v3 四开关（channel_version=5；全部独立、保留 chver=4 作对照）
+    rf_fc_hz: float = 2.452e9                   # ② 5GHz 预设改 5.5e9（802.11ac UNII 频段）
+    rf_n_sub: int = 128                         # ④ 80MHz 预设改 256（SCS 312.5kHz 不变）
+    rf_ula: int = 1                             # ③ 每 RX ULA 元数（v3=4，λ/2 间距）
+    body_fidelity: str = 'off'                  # ① off | patch_diffuse（0b 验证安全）
+    body_diffuse_cal: float = 8e-4              # 漫散射 subordinate 定标（≈0.3× specular）
 
 
 def load_har_config(path=None):

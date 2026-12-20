@@ -34,9 +34,11 @@ RT_SEED = 20261128
 SCATTER_COEFF = 0.4               # 墙面/家具漫散射系数（ITU 默认 0 = 无漫散射）
 
 
-def subcarrier_freqs():
-    "f_k = fc + (k - 64) * Δf（bin64 = DC @ fc，ESP32 约定）。"
-    return FC_HZ + (np.arange(N_SUB) - 64) * DELTA_F_HZ
+def subcarrier_freqs(fc_hz=None, n_sub=None):
+    "f_k = fc + (k - n/2) * Δf（bin n/2 = DC @ fc）；缺省 = chver4 口径。"
+    fc = float(fc_hz) if fc_hz is not None else FC_HZ
+    n = int(n_sub) if n_sub is not None else N_SUB
+    return fc + (np.arange(n) - n // 2) * DELTA_F_HZ
 
 
 def room_xml_raw(room_xml):
@@ -109,16 +111,45 @@ def solver_kw(diffuse=False, sps=1_000_000):
                 refraction=True, diffraction=False)
 
 
-def _cir_to_csi(paths, n_rx, freqs):
-    "CIR -> 频域 CSI (n_rx, F) complex64。"
+def _cir_to_csi(paths, n_rx, freqs, ula=1):
+    """CIR -> 频域 CSI。ula=1 返回 (n_rx, F)；ula>1 返回 (n_rx, ula, F)
+    （synthetic_array：tau 无天线维，a 有——阵列响应用解析相位）。"""
     a, tau = paths.cir(normalize_delays=False, out_type='numpy')
     a = np.asarray(a)
     if a.ndim == 6:
         a = a[..., 0]
-    h = a.reshape(n_rx, -1)
-    ph = np.exp(-2j * np.pi * freqs[None, None, :]
-                * np.asarray(tau).reshape(n_rx, -1)[:, :, None])
-    return (h[:, :, None] * ph).sum(axis=1).astype(np.complex64)
+    tau = np.asarray(tau).ravel()
+    a = np.asarray(a).ravel()
+    # cir 输出布局跨调用不定（主解 (n_rx,ula,P[,1])、spec 解 (n_rx,P) 实测）：
+    # 候选布局 + tau 尺寸一致性消歧
+    cands = []
+    if a.size % (n_rx * int(ula)) == 0:
+        cands.append((n_rx, int(ula), a.size // (n_rx * int(ula))))
+    if a.size % n_rx == 0:
+        cands.append((n_rx, 1, a.size // n_rx))
+    chosen = None
+    for shp in cands:
+        n_el = shp[0] * shp[1] * shp[2]
+        if tau.size in (n_el, shp[0] * shp[2] * int(ula), shp[0] * shp[2]):
+            chosen = shp
+            break
+    if chosen is None:
+        chosen = cands[-1]                        # 兜底
+    a = a.reshape(chosen)
+    if tau.size == a.size:
+        tau = tau.reshape(a.shape)
+    elif tau.size == a.shape[0] * a.shape[2]:
+        tau = tau.reshape(a.shape[0], 1, a.shape[2])
+    elif tau.size == a.shape[0] * a.shape[2] * int(ula):
+        tau = tau.reshape(a.shape[0], int(ula), a.shape[2])
+    else:
+        tau = tau.reshape(a.shape[0], 1, a.shape[2])
+    ph = np.exp(-2j * np.pi * freqs[None, None, None, :]
+                * tau[..., None])                 # (n_rx, ula, P, F)
+    csi = (a[..., None] * ph).sum(axis=2)         # (n_rx, ula, F)
+    if int(ula) == 1:
+        csi = csi[:, 0, :]
+    return csi.astype(np.complex64)
 
 
 _HUMAN_MAT_ID = 'mat-itu_wood_human'
@@ -147,14 +178,24 @@ def _load_scene_with(raw, frame_plys, tmp_path):
     return scene
 
 
-def _add_radios(scene, layout):
+def _add_radios(scene, layout, fc_hz=None, ula=None, tx_ula=1):
     import mitsuba as mi
     from sionna.rt import PlanarArray, Receiver, Transmitter
-    arr = PlanarArray(num_rows=1, num_cols=1, vertical_spacing=0.5,
-                      horizontal_spacing=0.5, pattern='iso', polarization='V')
-    scene.frequency = FC_HZ
-    scene.tx_array = arr
-    scene.rx_array = arr
+    fc = float(fc_hz) if fc_hz is not None else FC_HZ
+    n_ula = max(1, int(ula) if ula is not None else 1)
+    n_tx = max(1, int(tx_ula))
+    lam_half = 0.5                                  # 间距以波长为单位（λ/2）
+    arr_rx = PlanarArray(num_rows=1, num_cols=n_ula,
+                         vertical_spacing=lam_half,
+                         horizontal_spacing=lam_half,
+                         pattern='iso', polarization='V')
+    arr_tx = PlanarArray(num_rows=1, num_cols=n_tx,
+                         vertical_spacing=lam_half,
+                         horizontal_spacing=lam_half,
+                         pattern='iso', polarization='V')
+    scene.tx_array = arr_tx
+    scene.rx_array = arr_rx
+    scene.frequency = fc
     scene.add(Transmitter(name='tx', position=mi.Point3f(*map(float,
                                                                 layout['tx'])),
                           orientation=mi.Point3f(0., 0., 0.)))
@@ -225,7 +266,8 @@ def apply_mat_jitter(scene, jitter):
 
 
 def baseline_solve(room_xml, layout, out_dir, sps=1_000_000, seed=RT_SEED,
-                   diffuse=True, scatter=True, mat_jitter=None, verbose=True):
+                   diffuse=True, scatter=True, mat_jitter=None, verbose=True,
+                   fc_hz=None, n_sub=None, ula=1):
     """空室基线（无人体）：主 solve（diffuse+scatter）+ specular solve +
     LOS 差分 solve（los=False）。返回 dict:
       csi      (n_rx,F) 含漫散射基线（mid/weak 解析层叠加用）
@@ -250,16 +292,16 @@ def baseline_solve(room_xml, layout, out_dir, sps=1_000_000, seed=RT_SEED,
     timing = {}
     t0 = time.perf_counter()
     csi = _cir_to_csi(solver(scene, seed=seed, **solver_kw(diffuse, sps)),
-                      n_rx, freqs)
+                      n_rx, freqs, ula)
     timing['main_ms'] = round((time.perf_counter() - t0) * 1e3)
     t0 = time.perf_counter()
     csi_spec = _cir_to_csi(solver(scene, seed=seed, **solver_kw(False, sps)),
-                           n_rx, freqs)
+                           n_rx, freqs, ula)
     timing['spec_ms'] = round((time.perf_counter() - t0) * 1e3)
     t0 = time.perf_counter()
     kw = solver_kw(False, sps)
     kw['los'] = False
-    los_off = _cir_to_csi(solver(scene, seed=seed, **kw), n_rx, freqs)
+    los_off = _cir_to_csi(solver(scene, seed=seed, **kw), n_rx, freqs, ula)
     timing['los_ms'] = round((time.perf_counter() - t0) * 1e3)
     if verbose:
         print(f'  基线: main {timing["main_ms"]}ms spec {timing["spec_ms"]}ms '
@@ -269,7 +311,8 @@ def baseline_solve(room_xml, layout, out_dir, sps=1_000_000, seed=RT_SEED,
 
 
 def baseline_paths_solve(room_xml, layout, out_dir, sps=1_000_000, seed=RT_SEED,
-                         mat_jitter=None, verbose=True):
+                         mat_jitter=None, verbose=True,
+                         fc_hz=None, n_sub=None, ula=1):
     """specular-only 求解 + 逐路径导出（多径遮挡用；与 baseline_solve 的
     csi_spec 同种子同设置（含材质抖动），求和应与 csi_spec 一致）。
 
@@ -282,7 +325,7 @@ def baseline_paths_solve(room_xml, layout, out_dir, sps=1_000_000, seed=RT_SEED,
     os.makedirs(out_dir, exist_ok=True)
     scene = _load_scene_with(raw, [], os.path.join(out_dir,
                                                    f'_bp_{os.getpid()}.xml'))
-    n_rx = _add_radios(scene, layout)
+    n_rx = _add_radios(scene, layout, fc_hz=fc_hz, ula=ula)
     set_scatter_coefficient(scene)
     if mat_jitter:
         apply_mat_jitter(scene, mat_jitter)
@@ -290,9 +333,10 @@ def baseline_paths_solve(room_xml, layout, out_dir, sps=1_000_000, seed=RT_SEED,
     paths = solver(scene, seed=seed, **solver_kw(False, sps))
     a, tau = paths.cir(normalize_delays=False, out_type='numpy')
     a = np.asarray(a)
-    a = a[..., 0] if a.ndim == 6 else a
-    a = a.reshape(n_rx, -1).astype(np.complex64)
-    tau = np.asarray(tau, dtype=np.float64).reshape(n_rx, -1)
+    if a.ndim == 6:
+        a = a[..., 0]                                     # 末维 = 极化
+    a = np.asarray(a).reshape(n_rx, int(ula), -1).mean(axis=1)  # RX 天线均值 → (n_rx, P)
+    tau = np.asarray(tau, dtype=np.float64).reshape(n_rx, -1)   # (n_rx, P)
     vert = np.asarray(paths.vertices, dtype=np.float32)   # (D, n_rx, 1, P, 3)
     vert = vert[:, :, 0].transpose(1, 0, 2, 3)            # (n_rx, D, P, 3)
     vert = vert.transpose(0, 2, 1, 3)                     # (n_rx, P, D, 3)
@@ -309,14 +353,15 @@ def baseline_paths_solve(room_xml, layout, out_dir, sps=1_000_000, seed=RT_SEED,
 
 def solve_frames(room_xml, frames_dirs, layout, out_dir, sps=1_000_000,
                  seed=RT_SEED, frame_ids=None, verbose=True,
-                 perm=BODY_PERMITTIVITY, cond=BODY_CONDUCTIVITY):
+                 perm=BODY_PERMITTIVITY, cond=BODY_CONDUCTIVITY,
+                 fc_hz=None, n_sub=None, ula=1):
     """strong 层逐帧人体 specular RT（多人同帧注入；PLY 已世界系，恒等变换）。
 
     frames_dirs: [dir, ...] 每人一个烘焙帧目录（frame_XXXX.ply）
     返回 (csi (T, n_rx, F) complex64, timing)。T = 各人帧数最小值。"""
     from sionna.rt import PathSolver
     raw = room_xml_raw(room_xml)
-    freqs = subcarrier_freqs()
+    freqs = subcarrier_freqs(fc_hz, n_sub)
     per_person = []
     for fd in frames_dirs:
         fs = sorted(f for f in os.listdir(fd)
@@ -336,11 +381,11 @@ def solve_frames(room_xml, frames_dirs, layout, out_dir, sps=1_000_000,
         plys = [pp[fi] for pp in per_person]
         scene = _load_scene_with(raw, plys,
                                  os.path.join(out_dir, f'_f_{fi}.xml'))
-        _add_radios(scene, layout)
+        n_rx = _add_radios(scene, layout, fc_hz=fc_hz, ula=ula)
         used = set_body_material(scene, perm, cond)
         t1 = time.perf_counter()
         csi_frames.append(_cir_to_csi(solver(scene, seed=seed, **kw),
-                                      n_rx, freqs))
+                                      n_rx, freqs, ula))
         t2 = time.perf_counter()
         t_load += t1 - t0
         t_solve += t2 - t1

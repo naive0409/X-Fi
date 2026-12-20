@@ -1,0 +1,51 @@
+# HAR v3 感知语料生成预设（channel_version=5；chver=4 sionna_har_dataset_v2 保留作对照）
+# 四开关（全部独立可关）：
+#   ① body_fidelity: patch_diffuse（阶段 0b 验证：确定性逐面片相位、时间相干、
+#      随体速度单调衰减；noise 对照相干——延迟谱主导，解析漫散射无 D81 MC 噪声）
+#   ② fc: 2.452→5.5 GHz（802.11ac 80MHz 频段 UNII 中心群内；非毫米波）
+#   ③ 每 RX 4 元 ULA（λ/2 间距，synthetic_array=True）
+#   ④ 带宽 80MHz：SCS 312.5kHz 不变、SC 128→256
+# CSI 形状 (T, 7, 4, 256)；LOS 阻挡保持解析叠加；多径遮挡/路径导出随 v3。
+# ⚠ v1/v2 避坑沿用：人体 mesh 镜面无响应；逐帧人体 RT 不收敛（勿回退）；
+#   binary PLY；channel_version 纪律；GPU 分片并行。
+out_root: sionna_har_dataset_v3
+scene_root: sionna_dataset/scenes
+n_rooms: 400
+n_layouts: 2
+fps_out: 100.0
+window_s: 3.0
+window_stride_s: 0.5
+seed_base: 2026
+body_permittivity: 45.0
+body_conductivity: 1.5
+id_draws: 2
+anthro_jitter: 0.08
+speed_factors: [0.8, 1.0, 1.25]
+mirror: true
+tier_probs: [0.32, 0.43, 0.25]
+bake_s_cycle: 6.0
+fall_bake_s: 3.0
+strong_rt: false
+sit_rooms_per_id: 2
+bend_rooms_per_id: 1
+fall_rooms_per_id: 2
+pc_counts: [2, 3, 4]
+pc_per_count: 300
+pi_prods_per_id: 1
+rt_sps: 1000000
+baseline_sps: 1000000
+mat_jitter: 0.2
+scatter_coeff: 0.4
+# v3 四开关
+rf_fc_hz: 5.5e+9                  # ② 802.11ac UNII 80MHz 中心群内（记录）
+rf_n_sub: 256                    # ④ 80MHz
+rf_ula: 4                        # ③ 每 RX 4 元 ULA（λ/2）
+body_fidelity: patch_diffuse     # ① 阶段 0b 验证通过
+body_diffuse_cal: 8e-4           # 漫散射 subordinate（≈0.3× specular）
+channel_version: 5
+# G1 fm v3（阶段 2）
+fm_n_rooms: 1000
+fm_layouts: 10
+fm_mat_jitter: 0.0
+fm_out_dir: baselines_fm
+workers: 12

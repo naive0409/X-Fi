@@ -190,7 +190,8 @@ def load_or_solve_baseline(cfg, inst, meta, scene_xml, verbose=False):
     lay = layout_of(cfg, inst, meta)
     res = baseline_solve(scene_xml, lay, os.path.join(cfg.out_root, 'baselines'),
                          sps=cfg.baseline_sps, mat_jitter=lay['mat_jitter'],
-                         verbose=verbose)
+                         verbose=verbose, fc_hz=cfg.rf_fc_hz,
+                         n_sub=cfg.rf_n_sub, ula=cfg.rf_ula)
     tmp = path + '.tmp'
     with open(tmp, 'wb') as f:
         np.savez_compressed(f, csi=res['csi'], csi_spec=res['csi_spec'],
@@ -699,7 +700,7 @@ def run_production(spec, cfg, characters, verbose=True):
                            'window': window, 'pl': pl})
 
     # CSI
-    freqs = subcarrier_freqs()
+    freqs = subcarrier_freqs(cfg.rf_fc_hz, cfg.rf_n_sub)
     base = load_or_solve_baseline(cfg, inst, meta, scene_xml)
     n_rx = len(base['rx'])
     if fast:
@@ -730,13 +731,16 @@ def run_production(spec, cfg, characters, verbose=True):
             for ri, r in enumerate(base['rx']):
                 csi[:, ri, :] += body_channel_model(
                     base['tx'], r, bps[pi][:T], freqs,
-                    los_csi=base['los_csi'][ri], a_body=a_body)
+                    los_csi=base['los_csi'][ri], a_body=a_body,
+                    body_fidelity=cfg.body_fidelity,
+                    cal_d=cfg.body_diffuse_cal)
                 if paths_data is not None:
                     from sionna_gen.har_channel import path_occlusion_perturb
                     csi[:, ri, :] += path_occlusion_perturb(
                         base['tx'], r, paths_data['a'][ri],
                         paths_data['tau'][ri], paths_data['vert'][ri],
                         bps[pi][:T], freqs)
+            csi = csi  # 遮挡调制与天线维兼容（per-RX 切片后形状不变）
         timing_rt = {'model_s': round(time.perf_counter() - t1, 2)}
 
     # QC（快路径：几何未变，沿用旧 QC 记录）
@@ -836,11 +840,14 @@ def run_production(spec, cfg, characters, verbose=True):
                 'path_occlusion': bool(cfg.path_occlusion),
                 'room_size': meta['room'],
                 'tx_xyz': list(base['tx']), 'rx_xyz': [list(r) for r in base['rx']],
-                'n_frames': int(T), 'n_persons': len(bake_dirs),
+                'n_frames': int(T), 'n_persons': len(persons_meta),
                 'persons': persons_meta, 'windows': windows,
                 'qc': qc, 'timing': {'bake_s': t_bake, **timing_rt},
-                'rf': {'fc_hz': 2.452e9, 'n_subcarriers': 128,
+                'rf': {'fc_hz': float(cfg.rf_fc_hz),
+                       'n_subcarriers': int(cfg.rf_n_sub),
+                       'ula': int(cfg.rf_ula),
                        'delta_f_hz': 312.5e3, 'fps': cfg.fps_out,
+                       'body_fidelity': cfg.body_fidelity,
                        'baseline': os.path.relpath(baseline_path(cfg, inst))}}
     tmp = meta_path + '.tmp'
     with open(tmp, 'w') as f:
@@ -984,13 +991,15 @@ def merge_fm_manifest(cfg):
         if key not in seen:
             seen.add(key)
             uniq.append(r)
-    settings = {'fc_hz': 2.452e9, 'n_subcarriers': 128,
+    settings = {'fc_hz': float(cfg.rf_fc_hz), 'n_subcarriers': int(cfg.rf_n_sub),
+                'ula': int(cfg.rf_ula),
                 'delta_f_hz': 312.5e3, 'max_depth': 3,
                 'samples_per_src': 1000000,
                 'scattering_coefficient': 0.4, 'mat_jitter': 0.0,
                 'n_rx': '6-8（墙位候选剔除距 TX<2m）',
                 'solver': 'sionna-rt PathSolver deterministic',
-                'rt_seed': 20261128, 'baseline_seed': 20261128}
+                'rt_seed': 20261128, 'baseline_seed': 20261128,
+                'channel_version': int(getattr(cfg, 'channel_version', 4))}
     with open(os.path.join(out_dir, 'manifest.json'), 'w') as f:
         json.dump({'settings': settings, 'instances': uniq}, f,
                   ensure_ascii=False, indent=1)
