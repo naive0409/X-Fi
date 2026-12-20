@@ -64,6 +64,11 @@ def main():
     epochs = cfg['optim']['epochs']
     batch = cfg['data']['batch_size']
 
+    def feats_tgts(insts):
+        feats = [corpus.features(i) for i in insts]
+        tgs = [corpus.target(i) for i in insts]
+        return feats, tgs
+
     def batches(idx, shuffle, epochs_n=1):
         for _ in range(epochs_n):
             order = np.random.permutation(idx) if shuffle else idx
@@ -79,8 +84,8 @@ def main():
             for bidx in tqdm(batches(tr, shuffle=True),
                              total=(len(tr) + batch - 1) // batch,
                              desc=f'epoch {epoch + 1}'):
-                feats = [corpus.features(i) for i in bidx]
-                tgs = [corpus.target(i) for i in bidx]
+                insts = [corpus.instances[int(i)] for i in bidx]
+                feats, tgs = feats_tgts(insts)
                 patches = torch.as_tensor(np.stack([f['patches'] for f in feats]),
                                           device=device)
                 cn = torch.as_tensor(np.stack([f['center_norm'] for f in feats]),
@@ -109,14 +114,18 @@ def main():
     saved = torch.load(last_path, map_location=device)
     model.load_state_dict(saved['model_state'])
 
+    def feats_tgts(insts):
+        feats = [corpus.features(i) for i in insts]
+        tgs = [corpus.target(i) for i in insts]
+        return feats, tgs
+
     @torch.no_grad()
-    def predict(idx):
+    def predict(insts):
         model.eval()
         preds, tgts, rmsl = [], [], []
-        for bidx in tqdm(batches(idx, shuffle=False),
-                         total=(len(idx) + batch - 1) // batch, desc='predict'):
-            feats = [corpus.features(i) for i in bidx]
-            tgs = [corpus.target(i) for i in bidx]
+        for s in tqdm(range(0, len(insts), batch), desc='predict'):
+            insts_b = insts[s:s + batch]
+            feats, tgs = feats_tgts(insts_b)
             patches = torch.as_tensor(np.stack([f['patches'] for f in feats]),
                                       device=device)
             cn = torch.as_tensor(np.stack([f['center_norm'] for f in feats]),
@@ -130,29 +139,33 @@ def main():
         return np.concatenate(preds), np.concatenate(tgts), np.array(rmsl)
 
     def nmse_cos(pred_n, tgt_n):
-        "归一化域 NMSE（dB，逐实例均值）+ 复数余弦相似度均值。"
-        p = pred_n.transpose(0, 1, 2, 3).reshape(len(pred_n), -1)
+        "归一化域 NMSE（dB，逐实例均值）+ 复数余弦相似度均值。(N,7,2,128) 布局。"
+        p = pred_n.reshape(len(pred_n), -1)
         t = tgt_n.reshape(len(tgt_n), -1)
         nmse = 10 * np.log10(((p - t) ** 2).sum(axis=1) / np.maximum((t ** 2).sum(axis=1), 1e-12))
-        pc = p[:, :128] + 1j * p[:, 128:]; tc = t[:, :128] + 1j * t[:, 128:]
+        pc = (pred_n[:, :, 0, :].reshape(len(pred_n), -1)
+              + 1j * pred_n[:, :, 1, :].reshape(len(pred_n), -1))
+        tc = (tgt_n[:, :, 0, :].reshape(len(tgt_n), -1)
+              + 1j * tgt_n[:, :, 1, :].reshape(len(tgt_n), -1))
         cos = np.abs(np.einsum('ij,ij->i', pc, tc.conj())) / np.maximum(
             np.linalg.norm(pc, axis=1) * np.linalg.norm(tc, axis=1), 1e-12)
         return float(nmse.mean()), float(cos.mean())
 
     # 零对照：训练房间归一化基线均值（恒量）
-    tr_t = np.stack([corpus.target(i)[0] for i in tr[:400]])
+    tr_t = np.stack([corpus.target(corpus.instances[int(i)])[0] for i in tr[:400]])
     zero = tr_t.mean(axis=0)[None]
 
     results = {}
     for name, idx in (('test', te), ('train', tr[:400])):
-        pn, tn, _ = predict(idx)
+        insts = [corpus.instances[int(i)] for i in idx[:400]]
+        pn, tn, _ = predict(insts)
         nmse, cos = nmse_cos(pn, tn)
-        zn = np.repeat(zero, len(idx), axis=0)
+        zn = np.repeat(zero, len(insts), axis=0)
         znmse, zcos = nmse_cos(zn, tn)
         results[name] = {'nmse_db': nmse, 'cos': cos,
                          'zero_nmse_db': znmse, 'zero_cos': zcos}
         print(f'{name}: NMSE {nmse:.2f} dB (零对照 {znmse:.2f}) | '
-              f'cos {cos:.4f} (零对照 {zcos:.4f}) | n={len(idx)}')
+              f'cos {cos:.4f} (零对照 {zcos:.4f}) | n={len(insts)}')
     with open(os.path.join(run_dir, 'results.json'), 'w') as f:
         json.dump({'run_name': run_name, 'epochs': saved.get('epoch'),
                    'metrics': results,
@@ -161,16 +174,18 @@ def main():
                    'split': {'train_rooms': len(tr_rooms),
                              'test_rooms': len(te_rooms)}}, f, indent=2)
 
-    # ---- dump 全部实例预测基线（去归一化）→ 下游 --baseline-source fm
+    # ---- dump 预测基线（去归一化）→ 下游 --baseline-source fm
+    # 覆盖全部实例（新房间池 + twin 组）：twin = v2 下游房间（Δ(fm) 消费对象）
     out_dir = os.path.join('..', 'data', 'fm_baseline_pred')
     os.makedirs(out_dir, exist_ok=True)
-    pn_all, tn_all, lr_all = predict(np.arange(len(corpus.instances)))
-    for k, inst in enumerate(corpus.instances):
-        p = pn_all[k].transpose(1, 0, 2)                   # (7,2,128) re/im
-        csi = (p[:, 0] + 1j * p[:, 1]) * (10 ** lr_all[k])
+    dump_insts = list(corpus.instances) + list(corpus.twins)
+    pn_all, _, rms_all = predict(dump_insts)
+    for k, inst in enumerate(dump_insts):
+        p = pn_all[k]                                      # (7,2,128) re/im
+        csi = (p[:, 0, :] + 1j * p[:, 1, :]) * (10 ** rms_all[k])
         np.savez_compressed(os.path.join(out_dir, inst['file']),
                             csi=csi.astype(np.complex64))
-    print(f'dumped {len(corpus.instances)} 预测基线 -> {out_dir}')
+    print(f'dumped {len(dump_insts)} 预测基线 -> {out_dir}')
 
 
 if __name__ == '__main__':

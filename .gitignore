@@ -189,3 +189,4 @@ sionna_har_dataset_v2
 # Train Shell Script
 XRF55_HAR/_*.sh
 
+XRF55_HAR/fm_checkpoints

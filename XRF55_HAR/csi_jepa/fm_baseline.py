@@ -36,8 +36,12 @@ class FmBaselineCorpus:
         with open(os.path.join(fm_dir, 'manifest.json')) as f:
             man = json.load(f)
         entries = man['instances'] if isinstance(man, dict) else man
+        # twin=True = v2 400 房的无抖动孪生（下游房间！）——**不进代理训练/评测**
+        #（零泄漏：代理训练/测试只看新房间池），仅用于预测 dump（下游 Δ(fm) 消费）
+        self.twins = [e for e in entries if e.get('twin')]
+        pool = [e for e in entries if not e.get('twin')]
         self.instances = []
-        for e in entries:
+        for e in pool:
             room, layout = int(e['room']), int(e['layout'])
             self.instances.append({'room': room, 'layout': layout,
                                    'file': e.get('file',
@@ -53,8 +57,10 @@ class FmBaselineCorpus:
             i['split'] = 'train' if i['room'] in self.train_rooms else 'test'
         self._mat_cache, self._tgt_cache = {}, {}
         n_tr = sum(1 for i in self.instances if i['split'] == 'train')
-        print(f'fm_baseline 语料: {len(self.instances)} 实例 / {len(rooms)} 房间'
-              f'（train {n_tr} / test {len(self.instances) - n_tr}）')
+        print(f'fm_baseline 语料: 新房间池 {len(self.instances)} 实例 / '
+              f'{len(rooms)} 房间（train {n_tr} / test '
+              f'{len(self.instances) - n_tr}）；twin 组 {len(self.twins)} '
+              f'实例仅预测 dump（v2 下游房间，零训练泄漏）')
 
     def splits(self):
         idx = np.arange(len(self.instances))
@@ -69,13 +75,13 @@ class FmBaselineCorpus:
                                          np.asarray(f['bbox']))
         return self._mat_cache[room]
 
-    def features(self, idx):
-        "实例 idx -> (patches (64,32,6) f32, center_norm (64,3), tx/rx 归一化 (3,)+(7,3))"
-        inst = self.instances[int(idx)]
-        xyz_mat, bbox = self._mat(inst['room'])
+    def features(self, inst):
+        "实例 dict -> (patches (64,32,6) f32, center_norm (64,3), tx/rx 归一化 (3,)+(7,3))"
+        room, layout = int(inst['room']), int(inst['layout'])
+        xyz_mat, bbox = self._mat(room)
         lo, hi = bbox[0], bbox[1]
         span = np.maximum(hi - lo, 1e-6)
-        rng = np.random.RandomState(hash((inst['room'], inst['layout'])) % 2**31)
+        rng = np.random.RandomState(hash((room, layout)) % 2**31)
         sel = rng.choice(len(xyz_mat), size=2048, replace=False)
         pts = xyz_mat[sel]                                   # (2048,6)
         geo = pts[:, :3]
@@ -108,7 +114,7 @@ class FmBaselineCorpus:
         return self._fm_npz(inst)['rx']
 
     def _fm_npz(self, inst):
-        key = (inst['room'], inst['layout'])
+        key = (int(inst['room']), int(inst['layout']))
         if key not in self._tgt_cache:
             with np.load(os.path.join(self.fm_dir, inst['file'])) as f:
                 self._tgt_cache[key] = {'csi': np.asarray(f['csi']),
@@ -116,9 +122,9 @@ class FmBaselineCorpus:
                                         'rx': np.asarray(f['rx'])}
         return self._tgt_cache[key]
 
-    def target(self, idx):
-        "实例 idx -> (norm (7,2,128) f32, log_rms float)。"
-        b = self._fm_npz(self.instances[int(idx)])['csi']     # (7,128) c64
+    def target(self, inst):
+        "实例 dict -> (norm (7,2,128) f32, log_rms float)。"
+        b = self._fm_npz(inst)['csi']                         # (7,128) c64
         rms = float(np.sqrt((np.abs(b) ** 2).mean()))
         norm = np.stack([b.real, b.imag], axis=1).astype(np.float32) / max(rms, 1e-12)
         return norm, float(np.log10(max(rms, 1e-12)))

@@ -79,11 +79,12 @@ class SionnaHarV2Corpus:
                  env_dir=ENV_DIR, train_frac=0.85, seed=3407, pc_balanced=False,
                  delta_baseline=False, room_holdout=0, input_mode='raw',
                  awgn_snr_db=None, pplid_base=False, baseline_source='rt',
-                 env_source='xyz', link_geom=False):
+                 env_source='xyz', link_geom=False, input_repr='amp'):
         assert task in TASKS, task
         assert input_mode in ('raw', 'dev', 'detrend'), input_mode
         assert baseline_source in ('rt', 'fm'), baseline_source
         assert env_source in ('xyz', 'mat8'), env_source
+        assert input_repr in ('amp', 'reim'), input_repr
         self.task, self.seq_dir, self.env_dir = task, seq_dir, env_dir
         self.delta_baseline = bool(delta_baseline)   # Δcsi = 窗 − 空室基线（已知空室先验；仅诊断口径）
         self.baseline_source = baseline_source       # 'rt'=RT 空室基线（诊断）| 'fm'=代理预测（可部署，D86）
@@ -111,6 +112,9 @@ class SionnaHarV2Corpus:
         #             身体阴影同被移除，stand_idle 类按"低动态能量"线索残存）
         self.input_mode = input_mode
         self.awgn_snr_db = awgn_snr_db
+        # CSI 表示：'amp'=幅度 (256,T)（原协议，相位丢弃）| 'reim'=复数线性表示
+        # (512,T)（rx-major [re|im]×2RX——相位信息完整携带，2p 可分性相位探针 D87）
+        self.input_repr = input_repr
         wins = load_windows(win_dir)
         by_prod = OrderedDict()
         for w in wins:
@@ -310,6 +314,20 @@ class V2WindowDataset(torch.utils.data.Dataset):
             from sionna_gen.har_receiver import add_awgn, window_rng
             rng = window_rng(s['prod'], s['t0'], seed=777)   # 噪声种子独立于观测层
             csi = add_awgn(csi, self.corpus.awgn_snr_db, rng)
+        if self.corpus.input_repr == 'reim':
+            # 复数线性表示：rx-major [re|im]——相位信息完整携带（D87 相位探针）
+            feats = []
+            for r in range(N_RX_USED):
+                c = csi[:, r, :]
+                feats.append(c.real)
+                feats.append(c.imag)
+            feat = np.concatenate(feats, axis=1).T        # (512,T)
+            return {'csi': np.ascontiguousarray(
+                        feat[:, :T_CANON].astype(np.float32)),
+                    'label': s['label'],
+                    'scenario': self.corpus.scene_id[s['key']],
+                    'scene_key': s['key'],
+                    'prod': s['prod'], 't0': s['t0']}
         amp = np.abs(csi[:, :N_RX_USED, :]).astype(np.float32)   # (300,2,128)
         amp = amp.reshape(amp.shape[0], -1).T                    # (256,300) rx-major
         return {'csi': np.ascontiguousarray(amp[:, :T_CANON]),

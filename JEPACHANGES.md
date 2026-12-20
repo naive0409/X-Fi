@@ -238,3 +238,14 @@ PROJECT_LOG §12.4（预注册）。
 | `G1_SPEC_baselines_fm.md`（新，仓库根） | 生成机交付规格：baselines_fm ≥4000 实例（v2 400 房无抖动孪生 800 + 新房间池 ≥800 房×4 布局零相交）+ manifest schema + 验收清单 |
 
 配套：PROJECT_LOG §13.16（迁移分析/设计/预注册判据/限制声明）；G1 交付前训练机可先行项 = 材质点云导出 + 追加组（mat8 条件化）/D（link-geom）四条下游（不依赖 G1）；Δ(fm) 两条与代理训练待 G1。
+
+### 13g. D87 相位探针 + D88 2p 上界探针 + 代理 dump 修正（2026-12-20/21）
+
+| 文件 | 内容 |
+|:--|:--|
+| `csi_jepa/sionna_har_v2_data.py`（增补） | `input_repr {amp,reim}`：reim = 复数线性表示 (512,T)（rx-major [re\|im]×2RX，相位完整携带） |
+| `sionna_har_v2_downstream.py`（增补） | `--input-repr` + har_csi 自动覆盖（channels 512 / patch_c 64，grid (8,10)=80 tokens 同算力）+ stats 缓存 `_reim` 后缀 + window_amp 适配 |
+| `probe_2p_separability.py`（新） | v3 阶段 0a：2p 理论可分上界探针——baselines/*_paths 逐径真值 + 真实 body_points 轨迹 + 精确生产前向（body_channel_model + path_occlusion_perturb 逐人逐 RX 叠加），五理想观测量 rank-AUROC（判据预注册于 docstring） |
+| `csi_jepa/fm_baseline.py` + `train_fm_baseline.py`（修正） | fm 语料 twin/new 分池（twin=v2 下游房间，不进代理训练，仅预测 dump）；features/target 改实例字典口径；dump 打包修正（误将 (7,2,128) 实数数组当基线——修正为 (7,128) c64） |
+
+结果（PROJECT_LOG §13.17/§13.16b）：D87 reim 探针——pplcnt 2p 0.17（主判失败：2p 表示层上限实锤关闭）但 **HAR 0.553/0.540（+10.6/+13.2pp，动态类大规模复活）**；dev+reim 塌缩 0.133（增益不可部署）；reim 条件化中性（第三表示域确认）。D88 上界探针——五观测量 AUROC 0.52–0.66，**2p 构造性缺失实锤**（显著遮挡径数 2p 均值 4× 但 placement 方差淹没；能量比 d'=0.01）。支撑 v3 ①人体保真度升级优先级最高。

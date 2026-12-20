@@ -119,13 +119,21 @@ def hier_decode(la, lb):
 
 
 def window_amp(corpus, sample_idx):
-    "单窗幅度 (256,300)（stats 计算用，与 V2WindowDataset.__getitem__ 同式样含 Δ 基线）。"
+    "单窗特征（stats 计算用，与 V2WindowDataset.__getitem__ 同式样含 Δ 基线/表示）。"
     s = corpus.samples[int(sample_idx)]
     path = os.path.join(corpus.seq_dir, f"prod_{s['prod']:05d}", 'csi.npz')
     with np.load(path) as f:
         csi = f['csi'][s['t0']:s['t0'] + T_CANON]
     if corpus.delta_baseline:
         csi = csi - corpus.baseline_csi(s['room'], s['layout'])[None, :, :]
+    if getattr(corpus, 'input_repr', 'amp') == 'reim':
+        feats = []
+        for r in range(2):
+            c = csi[:, r, :]
+            feats.append(c.real)
+            feats.append(c.imag)
+        feat = np.concatenate(feats, axis=1).T              # (512,T)
+        return np.ascontiguousarray(feat[:, :T_CANON].astype(np.float32))
     amp = np.abs(csi[:, :2, :]).astype(np.float32)
     return np.ascontiguousarray(amp.reshape(amp.shape[0], -1).T[:, :T_CANON])
 
@@ -246,6 +254,10 @@ def main():
                         help='mat8=8D 材质辐射点云条件化（D86 追加组，布局感知）')
     parser.add_argument('--link-geom', action='store_true',
                         help='D：tx/rx 坐标 9 维拼分类头（廉价几何探针）')
+    parser.add_argument('--input-repr', type=str, default='amp',
+                        choices=['amp', 'reim'],
+                        help='reim=复数线性表示 (512,T)（D87 相位探针：相位信息'
+                             '完整携带；channels 自动 512、patch_c 自动 64）')
     parser.add_argument('--head', type=str, default='cls',
                         choices=['cls', 'ordinal', 'hier'],
                         help='ordinal=累积 logit 序数回归（D85）；hier=层级计数头 '
@@ -293,7 +305,12 @@ def main():
                                pplid_base=bool(args.pplid_base and args.task == 'pplid'),
                                baseline_source=args.baseline_source,
                                env_source=args.env_source,
-                               link_geom=args.link_geom)
+                               link_geom=args.link_geom,
+                               input_repr=args.input_repr)
+    input_repr = corpus.input_repr
+    if input_repr == 'reim':
+        print('input_repr=reim: 复数线性表示 (512,T)（rx-major [re|im]——相位'
+              '信息完整携带；相位探针 D87）')
     if delta_bl:
         print('delta_baseline: 特征 = |窗 CSI − 空室基线|（已知空室先验，协议声明）')
     if input_mode == 'dev':
@@ -348,7 +365,15 @@ def main():
         print(f"architecture from checkpoint ({args.pretrained}, epoch {ckpt.get('epoch')})")
     _PROVIDER = PatchProvider(n_patches=int(mcg.get('n_patches', 64)),
                               patch_size=int(mcg.get('patch_size', 32)))
-    hcg = cfg['har_csi']
+    hcg = dict(cfg['har_csi'])
+    if input_repr == 'reim':
+        # 相位探针：channels 256→512（rx0 re/im、rx1 re/im）、patch_c 32→64
+        #（与 512 保持整除且 grid_c 不变=8）——token 网格 (8,10)=80 与 db 同
+        hcg['channels'] = 512
+        hcg['patch_c'] = 64
+        print(f"input_repr=reim: har_csi 覆盖 channels=512, patch_c=64 "
+              f"→ grid ({hcg['channels']//hcg['patch_c']},"
+              f"{hcg['time_steps']//hcg['patch_t']})")
     encoder = PCSIJEPA(dim=int(mcg['dim']), depth=int(mcg['depth']),
                        num_heads=int(mcg['num_heads']), ffn_dim=int(mcg['ffn_dim']),
                        dropout=float(mcg.get('dropout', 0.0)),
@@ -387,6 +412,7 @@ def main():
                              f'{"_room" if args.split == "room" else ""}'
                              f'{"_fm" if args.baseline_source == "fm" else ""}'
                              f'{"_mat8" if args.env_source == "mat8" else ""}'
+                             f'{"_reim" if input_repr == "reim" else ""}'
                              f'_c{corpus.chver}.npz')
         mean, std = channel_stats(corpus, tr, device,
                                   n_sub=int(dc.get('stats_subsample', 2000)),
@@ -520,6 +546,7 @@ def main():
                    'baseline_source': args.baseline_source,
                    'env_source': args.env_source,
                    'link_geom': bool(args.link_geom),
+                   'input_repr': input_repr,
                    'input_mode': input_mode, 'snr_db': snr_db,
                    'transfer': {'tensors': n_transfer, 'skipped': n_skip},
                    'n_train': len(tr), 'n_test': len(te),
