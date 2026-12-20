@@ -278,12 +278,12 @@ def baseline_solve(room_xml, layout, out_dir, sps=1_000_000, seed=RT_SEED,
     0.4 下静态漫散射占 |CSI| 的 26–121%，每实例一份抖动）。"""
     from sionna.rt import PathSolver
     raw = room_xml_raw(room_xml)
-    freqs = subcarrier_freqs()
+    freqs = subcarrier_freqs(fc_hz, n_sub)
     os.makedirs(out_dir, exist_ok=True)
     # 临时 XML 按 pid 唯一（多进程并行基线共用 out_dir，同名会互删）
     scene = _load_scene_with(raw, [],
                              os.path.join(out_dir, f'_b_{os.getpid()}.xml'))
-    n_rx = _add_radios(scene, layout)
+    n_rx = _add_radios(scene, layout, fc_hz=fc_hz, ula=ula)
     if scatter:
         set_scatter_coefficient(scene)
     if mat_jitter:
