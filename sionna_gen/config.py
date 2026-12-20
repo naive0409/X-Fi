@@ -194,6 +194,7 @@ class HarGenConfig:
     fm_layouts: int = 10                        # 新池每房间布局数
     fm_mat_jitter: float = 0.0                  # fm 基线材质抖动（一律 0——ITU 标称值）
     fm_out_dir: str = 'baselines_fm'            # 输出目录（out_root 下；不覆盖 baselines/）
+    fm_twin_source: str = 'sionna_har_dataset_v2'  # 孪生/排除房间源（chver4 语料的 productions；v3 换根时必须指回）
     # v3 四开关（channel_version=5；全部独立、保留 chver=4 作对照）
     rf_fc_hz: float = 2.452e9                   # ② 5GHz 预设改 5.5e9（802.11ac UNII 频段）
     rf_n_sub: int = 128                         # ④ 80MHz 预设改 256（SCS 312.5kHz 不变）

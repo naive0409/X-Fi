@@ -48,4 +48,5 @@ fm_n_rooms: 1000
 fm_layouts: 10
 fm_mat_jitter: 0.0
 fm_out_dir: baselines_fm
+fm_twin_source: sionna_har_dataset_v2   # 孪生/排除房间源 = chver4 语料（v2 400 间）
 workers: 12

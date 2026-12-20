@@ -870,10 +870,11 @@ def fm_baseline_path(cfg, room, layout):
     return os.path.join(fm_out_dir(cfg), f'room{room}_L{layout}.npz')
 
 
-def v2_rooms_set(cfg):
-    "v2 已用房间集合（productions meta 的 room 字段；代理/下游零相交的核心）。"
+def v2_rooms_set(cfg, root=None):
+    "已用房间集合（productions meta 的 room 字段；代理/下游零相交的核心）。"
+    root = root or cfg.out_root
     rooms = set()
-    for p in glob.glob(os.path.join(cfg.out_root, 'productions', 'prod_*',
+    for p in glob.glob(os.path.join(root, 'productions', 'prod_*',
                                     'meta.json')):
         try:
             with open(p) as f:
@@ -896,21 +897,25 @@ def fm_layout_of(cfg, inst, meta):
 
 
 def fm_instances(cfg):
-    "G1 实例清单：(a) v2 400 房×2 布局孪生 + (b) 新房间池×fm_layouts。"
-    v2r = v2_rooms_set(cfg)
-    pool = [r for r in available_rooms(cfg) if r not in v2r]
+    """G1 实例清单：(a) 孪生 = fm_twin_source 语料的房间集（v2 400 间——
+    换根时由 fm_twin_source 指回，否则 0）+ (b) 新房间池×fm_layouts
+    （排除孪生房间与本 out_root 已用房间——代理训练与下游零相交）。"""
+    twin_src = getattr(cfg, 'fm_twin_source', None) or cfg.out_root
+    twin_rooms = sorted(v2_rooms_set(cfg, root=twin_src))
+    exclude = set(twin_rooms) | v2_rooms_set(cfg)
+    pool = [r for r in available_rooms(cfg) if r not in exclude]
     rng = np.random.RandomState(cfg.seed_base * 7919 + 101)
     fm_rooms = sorted(int(r) for r in
                       rng.permutation(pool)[:int(getattr(cfg, 'fm_n_rooms',
                                                          1000))])
     insts = []
-    for r in sorted(v2r):
-        for l in range(2):                       # 孪生：与现有 baselines 同集
+    for r in twin_rooms:
+        for l in range(2):                       # 孪生：与下游语料同集
             insts.append({'room': int(r), 'layout': int(l), 'twin': True})
     for r in fm_rooms:
         for l in range(int(getattr(cfg, 'fm_layouts', 10))):
             insts.append({'room': int(r), 'layout': int(l), 'twin': False})
-    return insts, sorted(v2r), fm_rooms
+    return insts, twin_rooms, fm_rooms
 
 
 def phase_baselines_fm(cfg, shard=None, limit=None):
@@ -924,8 +929,9 @@ def phase_baselines_fm(cfg, shard=None, limit=None):
         insts = insts[:limit]
     out_dir = fm_out_dir(cfg)
     os.makedirs(out_dir, exist_ok=True)
-    print(f'[fm] 实例 {len(insts)}（孪生 v2 房 {len(v2r)} 间 × 2 + 新池 '
-          f'{len(fm_rooms)} 间 × {cfg.fm_layouts}），输出 {out_dir}，'
+    print(f'[fm] 实例 {len(insts)}（孪生 {len(twin_rooms)} 间 × 2 + 新池 '
+          f'{len(fm_rooms)} 间 × {cfg.fm_layouts}，零相交已排除 '
+          f'{len(exclude)} 间），输出 {out_dir}，'
           f'mat_jitter={cfg.fm_mat_jitter}', flush=True)
     t_all = time.perf_counter()
     recs = []
