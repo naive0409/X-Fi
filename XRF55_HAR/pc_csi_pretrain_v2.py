@@ -133,7 +133,14 @@ def main():
         seq_dir=dc.get('seq_dir'), win_dir=dc.get('win_dir'),
         env_dir=dc.get('env_dir'), train_frac=dc.get('train_frac', 0.85),
         seed=cfg['seed'], include_test=bool(dc.get('include_test', False)),
-        max_prods=args.limit_prods or None)
+        max_prods=args.limit_prods or None,
+        ant_mode=dc.get('ant_mode', 'all'), sc_mode=dc.get('sc_mode', 'full'),
+        cache_dir=dc.get('cache_dir'))
+    print(f'预训几何: chver={corpus.chver} n_sub={corpus.n_sub} '
+          f'n_ant={corpus.n_ant} ant_mode={corpus.ant_mode} '
+          f'sc_mode={corpus.sc_mode} '
+          f'feat_channels={2 * corpus.n_ant_sel * corpus.n_sc_sel} '
+          f'cache_dir={corpus.cache_dir}')
     base._CORPUS = corpus                       # 注入复用的 scene 分组辅助件
     train_idx = corpus.global_index()           # 预训语料只含 train 生产
     val = []

@@ -40,36 +40,40 @@ OUT_DIR = os.path.join(ROOT, 'data', 'har_env_pc_mat')
 
 N_POINTS = 40960                   # 全分辨率（与 v1 条件化点云同规模）
 N_FPS = 2048                       # 模型输入规模
-FC_GHZ = 2.452                     # ITU σ(f) 的频率参数（GHz）
+FC_GHZ = 2.452                     # 默认频率（v2/chver4 口径；v3 用 --fc 5.5）
 
-# ITU-R P.2040 材质电磁参数（f=2.452GHz；已与本机 sionna 版本
-# radio_materials/itu.py 的四参数式 εr=a·f^b, σ=c·f^d 核对一致）：
-#   concrete (5.24, 0, 0.0462, 0.7822) → σ=0.0932 | brick (3.91, 0, 0.0238, 0.16) → σ=0.0275
-#   marble (7.074, 0, 0.0055, 0.9262) → σ=0.0126 | wood (1.99, 0, 0.0047, 1.0718) → σ=0.0123
-#   metal (1.0, 0, 1e7, 0) → σ=1e7
-ITU_TABLE = {
-    'concrete': {'eps': 5.24, 'sigma': 0.0932},
-    'brick': {'eps': 3.91, 'sigma': 0.0275},
-    'marble': {'eps': 7.074, 'sigma': 0.0126},
-    'wood': {'eps': 1.99, 'sigma': 0.0123},
-    'metal': {'eps': 1.0, 'sigma': 1e7},
+# ITU-R P.2040 四参数式 εr = a·f^b, σ = c·f^d（f in GHz）——取值与本机 sionna
+# 版本 radio_materials/itu.py 一致（1–100GHz 频段栏）。
+#   2.452GHz: concrete σ=0.0932 | brick 0.0275 | marble 0.0126 | wood 0.0123
+#   5.5GHz (v3): concrete σ=0.175 | brick 0.031 | marble 0.027 | wood 0.029
+ITU_P2040 = {
+    'concrete': (5.24, 0.0, 0.0462, 0.7822),
+    'brick': (3.91, 0.0, 0.0238, 0.16),
+    'marble': (7.074, 0.0, 0.0055, 0.9262),
+    'wood': (1.99, 0.0, 0.0047, 1.0718),
+    'metal': (1.0, 0.0, 1e7, 0.0),
 }
 THICKNESS = 0.1                    # 与生成侧 wall_thickness 一致（m）
 
 
 def itu_params(material, fc_ghz=FC_GHZ):
-    "材质名 -> (σ, ε)。硬编码表（已与本机 sionna ITU 实现核对）。"
-    p = ITU_TABLE[material.lower()]
-    return (p['sigma'], p['eps'])
+    "材质名 -> (σ, ε) @ fc_ghz（ITU P.2040 四参数式）。"
+    a, b, c, d = ITU_P2040[material.lower()]
+    return (c * (fc_ghz ** d), a * (fc_ghz ** b))
+
+
+def rooms_seqdir(seq_dir):
+    "语料 productions 目录涉及的房间 id 列表（v2 / v3 共用）。"
+    rooms = set()
+    for d in sorted(glob.glob(os.path.join(seq_dir, 'prod_*'))):
+        with open(os.path.join(d, 'meta.json')) as f:
+            rooms.add(int(json.load(f)['room']))
+    return sorted(rooms)
 
 
 def rooms_v2():
     "v2 语料涉及的房间（400 间）。"
-    rooms = set()
-    for d in sorted(glob.glob(os.path.join(V2_SEQ_DIR, 'prod_*'))):
-        with open(os.path.join(d, 'meta.json')) as f:
-            rooms.add(int(json.load(f)['room']))
-    return sorted(rooms)
+    return rooms_seqdir(V2_SEQ_DIR)
 
 
 def rooms_manifest(path):
@@ -84,26 +88,37 @@ def rooms_manifest(path):
 def main():
     ap = argparse.ArgumentParser('材质感知环境点云导出（代理模型/条件化输入）')
     ap.add_argument('--rooms-from', type=str, default='v2',
-                    choices=['v2', 'manifest'], help='房间清单来源')
+                    choices=['v2', 'v3', 'manifest'], help='房间清单来源')
+    ap.add_argument('--fc', type=float, default=2.452,
+                    choices=[2.452, 5.5],
+                    help='ITU σ/εr 的频率（GHz）：2.452=v2 口径；5.5=v3 口径 '
+                         '→ 输出 data/har_env_pc_mat_5g')
     ap.add_argument('--manifest', type=str, default=FM_MANIFEST)
     ap.add_argument('--limit', type=int, default=0)
     ap.add_argument('--start', type=int, default=0)
     ap.add_argument('--num', type=int, default=0)
     ap.add_argument('--overwrite', action='store_true')
     args = ap.parse_args()
+    out_dir = OUT_DIR if args.fc == 2.452 else OUT_DIR + '_5g'
 
     from sionna_gen.pointcloud_exporter import load_ply_ascii
     import numpy as np
 
-    rooms = rooms_v2() if args.rooms_from == 'v2' else rooms_manifest(args.manifest)
+    if args.rooms_from == 'v2':
+        rooms = rooms_v2()
+    elif args.rooms_from == 'v3':
+        rooms = rooms_seqdir(os.path.join(ROOT, 'sionna_har_dataset_v3',
+                                          'productions'))
+    else:
+        rooms = rooms_manifest(args.manifest)
     rooms = rooms[args.start: args.start + args.num if args.num else None]
     if args.limit:
         rooms = rooms[:args.limit]
-    os.makedirs(OUT_DIR, exist_ok=True)
-    print(f'房间 {len(rooms)} 间 -> {OUT_DIR}')
+    os.makedirs(out_dir, exist_ok=True)
+    print(f'房间 {len(rooms)} 间 (fc={args.fc} GHz) -> {out_dir}')
 
     for rid in rooms:
-        out_path = os.path.join(OUT_DIR, f'scene_{rid}.npz')
+        out_path = os.path.join(out_dir, f'scene_{rid}.npz')
         if os.path.exists(out_path) and not args.overwrite:
             continue
         scene_dir = os.path.join(SCENE_LIB, f'scene_{rid}')
@@ -113,7 +128,7 @@ def main():
         tris, sig, eps, area2 = [], [], [], []
         for it in meta['items']:
             material = str(it['material']).lower()
-            s, e = itu_params(material)
+            s, e = itu_params(material, args.fc)
             verts, faces = load_ply_ascii(os.path.join(scene_dir, 'meshes',
                                                        it['mesh']))
             tri = verts[faces]                                   # (F,3,3)
@@ -157,7 +172,7 @@ def main():
         np.savez_compressed(out_path, xyz_mat=pts, xyz_mat_fps=fps, bbox=bbox,
                             meta=json.dumps({'room': int(rid), 'n': N_POINTS,
                                              'n_fps': N_FPS,
-                                             'fc_ghz': FC_GHZ,
+                                             'fc_ghz': args.fc,
                                              'thickness': THICKNESS,
                                              'ceiling_included': True}))
         print(f'scene_{rid}: {N_POINTS} pts / {len(a2)} faces')

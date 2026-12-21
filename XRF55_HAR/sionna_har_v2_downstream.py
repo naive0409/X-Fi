@@ -31,7 +31,8 @@ except ImportError:  # pragma: no cover
     SummaryWriter = None
 
 from csi_jepa.sionna_har_v2_data import (SionnaHarV2Corpus, V2WindowDataset,
-                                         sionna_har_v2_collate, T_CANON)
+                                         sionna_har_v2_collate, T_CANON,
+                                         select_and_feat, load_window_csi)
 from csi_jepa.pointcloud import PCSIJEPA, PatchProvider
 
 
@@ -119,23 +120,10 @@ def hier_decode(la, lb):
 
 
 def window_amp(corpus, sample_idx):
-    "单窗特征（stats 计算用，与 V2WindowDataset.__getitem__ 同式样含 Δ 基线/表示）。"
+    "单窗特征（stats 计算用，与 V2WindowDataset.__getitem__ 同式样含 Δ 基线/选择/表示）。"
     s = corpus.samples[int(sample_idx)]
-    path = os.path.join(corpus.seq_dir, f"prod_{s['prod']:05d}", 'csi.npz')
-    with np.load(path) as f:
-        csi = f['csi'][s['t0']:s['t0'] + T_CANON]
-    if corpus.delta_baseline:
-        csi = csi - corpus.baseline_csi(s['room'], s['layout'])[None, :, :]
-    if getattr(corpus, 'input_repr', 'amp') == 'reim':
-        feats = []
-        for r in range(2):
-            c = csi[:, r, :]
-            feats.append(c.real)
-            feats.append(c.imag)
-        feat = np.concatenate(feats, axis=1).T              # (512,T)
-        return np.ascontiguousarray(feat[:, :T_CANON].astype(np.float32))
-    amp = np.abs(csi[:, :2, :]).astype(np.float32)
-    return np.ascontiguousarray(amp.reshape(amp.shape[0], -1).T[:, :T_CANON])
+    csi = load_window_csi(corpus, s)                     # 优先 rx01 mmap 缓存
+    return select_and_feat(corpus, csi)
 
 
 def channel_stats(corpus, tr, device, n_sub=2000, cache=None, seed=3407):
@@ -256,8 +244,14 @@ def main():
                         help='D：tx/rx 坐标 9 维拼分类头（廉价几何探针）')
     parser.add_argument('--input-repr', type=str, default='amp',
                         choices=['amp', 'reim'],
-                        help='reim=复数线性表示 (512,T)（D87 相位探针：相位信息'
-                             '完整携带；channels 自动 512、patch_c 自动 64）')
+                        help='reim=复数线性表示（D87 相位探针：相位信息完整携带）')
+    parser.add_argument('--ant-mode', type=str, default=None,
+                        choices=['all', 'ant0'],
+                        help='v3 4D：all=4 元 ULA 全部 / ant0=首天线（缺省取 config data.ant_mode）')
+    parser.add_argument('--sc-mode', type=str, default=None,
+                        choices=['full', 'mid128'],
+                        help='v3 4D：full=256 SC / mid128=中段 128 SC（40MHz@5.5GHz）；'
+                             '缺省取 config data.sc_mode')
     parser.add_argument('--head', type=str, default='cls',
                         choices=['cls', 'ordinal', 'hier'],
                         help='ordinal=累积 logit 序数回归（D85）；hier=层级计数头 '
@@ -306,11 +300,20 @@ def main():
                                baseline_source=args.baseline_source,
                                env_source=args.env_source,
                                link_geom=args.link_geom,
-                               input_repr=args.input_repr)
+                               input_repr=args.input_repr,
+                               ant_mode=(args.ant_mode or dc.get('ant_mode', 'all')),
+                               sc_mode=(args.sc_mode or dc.get('sc_mode', 'full')),
+                               cache_dir=dc.get('cache_dir'),
+                               mat_dir=dc.get('mat_dir'))
     input_repr = corpus.input_repr
     if input_repr == 'reim':
-        print('input_repr=reim: 复数线性表示 (512,T)（rx-major [re|im]——相位'
-              '信息完整携带；相位探针 D87）')
+        print('input_repr=reim: 复数线性表示（rx-major [re|im]——相位信息完整携带；D87）')
+    if corpus.n_ant > 1 or corpus.n_sub > 128:
+        print(f'v3 4D 口径: n_sub={corpus.n_sub}, n_ant={corpus.n_ant} | '
+              f'ant_mode={corpus.ant_mode} (n_ant_sel={corpus.n_ant_sel}), '
+              f'sc_mode={corpus.sc_mode} (n_sc_sel={corpus.n_sc_sel}) | '
+              f'feat_channels={corpus.feat_channels()} | '
+              f'cache_dir={corpus.cache_dir}')
     if delta_bl:
         print('delta_baseline: 特征 = |窗 CSI − 空室基线|（已知空室先验，协议声明）')
     if input_mode == 'dev':
@@ -366,14 +369,15 @@ def main():
     _PROVIDER = PatchProvider(n_patches=int(mcg.get('n_patches', 64)),
                               patch_size=int(mcg.get('patch_size', 32)))
     hcg = dict(cfg['har_csi'])
-    if input_repr == 'reim':
-        # 相位探针：channels 256→512（rx0 re/im、rx1 re/im）、patch_c 32→64
-        #（与 512 保持整除且 grid_c 不变=8）——token 网格 (8,10)=80 与 db 同
-        hcg['channels'] = 512
-        hcg['patch_c'] = 64
-        print(f"input_repr=reim: har_csi 覆盖 channels=512, patch_c=64 "
-              f"→ grid ({hcg['channels']//hcg['patch_c']},"
-              f"{hcg['time_steps']//hcg['patch_t']})")
+    # 通道数由 corpus 口径决定（v2 amp 256 / reim 512；v3 full amp = 2×4×256 = 2048）
+    # patch_c = channels // 8 → grid_c=8（与 chver4 锚点同 token 预算）；patch_t 取 config
+    hcg['channels'] = int(corpus.feat_channels())
+    hcg['patch_c'] = hcg['channels'] // 8
+    print(f"har_csi 自动几何: channels={hcg['channels']}, patch_c={hcg['patch_c']} "
+          f"→ grid ({hcg['channels'] // hcg['patch_c']},"
+          f"{hcg['time_steps'] // hcg['patch_t']}) = "
+          f"{(hcg['channels'] // hcg['patch_c']) * (hcg['time_steps'] // hcg['patch_t'])}"
+          f" CSI tokens")
     encoder = PCSIJEPA(dim=int(mcg['dim']), depth=int(mcg['depth']),
                        num_heads=int(mcg['num_heads']), ffn_dim=int(mcg['ffn_dim']),
                        dropout=float(mcg.get('dropout', 0.0)),
@@ -413,7 +417,9 @@ def main():
                              f'{"_fm" if args.baseline_source == "fm" else ""}'
                              f'{"_mat8" if args.env_source == "mat8" else ""}'
                              f'{"_reim" if input_repr == "reim" else ""}'
-                             f'_c{corpus.chver}.npz')
+                             + (f'_ant{corpus.n_ant_sel}_sc{corpus.n_sc_sel}'
+                                if (corpus.n_ant > 1 or corpus.n_sub > 128) else '')
+                             + f'_c{corpus.chver}.npz')
         mean, std = channel_stats(corpus, tr, device,
                                   n_sub=int(dc.get('stats_subsample', 2000)),
                                   cache=cache, seed=cfg['seed'])
@@ -547,6 +553,7 @@ def main():
                    'env_source': args.env_source,
                    'link_geom': bool(args.link_geom),
                    'input_repr': input_repr,
+                   'ant_mode': corpus.ant_mode, 'sc_mode': corpus.sc_mode,
                    'input_mode': input_mode, 'snr_db': snr_db,
                    'transfer': {'tensors': n_transfer, 'skipped': n_skip},
                    'n_train': len(tr), 'n_test': len(te),

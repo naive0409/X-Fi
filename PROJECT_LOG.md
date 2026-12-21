@@ -1942,3 +1942,83 @@ CUDA_VISIBLE_DEVICES=1 $C --task har    --method har_scratch --scene-mode none -
 **判定：构造性缺失实锤**（全部观测量 AUROC 0.52–0.66，均在 ≤0.65 判定带或贴边；唯一例外"扰动能量比" 0.659 的 d'=0.01——两分布均值重合，0.009 的 AUROC 超额来自方差/尾部差异而非位置平移，不构成判别信号）。
 **机理性发现（本探针的核心产出）**：显著遮挡径数 2p 均值是 1p 的 4 倍（1.10 vs 0.27）但 AUROC 仅 0.517——**组内"站位/朝向方差"比"人数增量信号"大约一个数量级**：一个强遮挡位的单人窗，遮挡结构比弱位的双人窗更极端。这从构造层面解释了 CE/序数/CORN/层级四损失族在 2p 上的集体失败（§13.15）：标签增量信号（+1 人）被 placement 方差淹没，且该方差在幅度/相位双表示下均无法被现有模型剥离。
 **对 v3 的建议**：① 人体保真度升级（体-体互耦 + 逐体漫散射）**优先级最高确认**——当前构造中两体互耦与漫散干涉确实不存在，探针证明现有可分信号不足；②③④（5GHz/ULA/80MHz）按原计划并行——它们改善精细动态类与角度/时延分辨，与 2p 问题的因果链不同。
+
+### 13.19 v3（chver=5）训练机适配 + 点云条件化重测矩阵（D89，2026-12-21）
+
+**背景**：生成机交付 `sionna_har_dataset_v3`（chver=5：patch_diffuse / 5.5GHz / 4-ant ULA / 80MHz-256SC，四项开关全开；采样矩阵与 v2 逐位一致）。训练机核对：3756 生产 / 23,268 去重窗，窗键与标签同 v2；**生产级划分（seed 3407+17）与 chver4 逐位一致**（train 3201 / test 555 prod）；env 点云 `data/har_env_pc` 400 间覆盖 v3 全部房间；baselines (7,4,256) 793 实例；baselines_fm 10,800（twin 800 = v2 400 间 + 新池 1000 间×10 布局，零相交）。
+**矩阵目的（人工明确）**：检验**引入点云条件化能否给下游任务带来增益**——在 v3 升级物理设定下重测 chver4 上为负的条件化结论（D85–D86）；**不做** v3-vs-v2 锚点对照与读取侧单参消融；`scratch_none` 仅作无点云基线。
+
+**读链适配（全部在 XRF55_HAR/，向后兼容）**：
+- token 预算与 chver4 锚点一致：`channels = 2×4×256 = 2048`（amp, rx0+rx1）；`patch_c = channels//8 = 256`；`patch_t = 30` → grid (8,10) = **80 CSI tokens**；条件化 +64 scene tokens = 144
+- `csi_jepa/sionna_har_v2_data.py`：corpus 增 `ant_mode`(all/ant0)/`sc_mode`(full/mid128)/`cache_dir`/`mat_dir`；从 `rf` 读 `n_subcarriers`/`ula`；`feat_channels()`；共享 `select_and_feat()`（3D/4D 同一入口，v2 逐位不变）；rx01 缓存 mmap；delta `baseline[None]` 广播；`load_window_csi()`
+- `sionna_har_v2_downstream.py`：`--ant-mode/--sc-mode`；`hcg` 自动几何（channels=feat_channels，patch_c=channels//8）；stats 缓存 `_ant{n}_sc{m}`（v3 → `_c5`，v2 名不变）；results.json 记 ant_mode/sc_mode
+- `build_v3_cache.py`：**v3 rx01 缓存** `sionna_har_dataset_v3/rx01_cache/`（3756 个 `(T,2,4,256)` c64 未压缩 .npy，34.4GB，6 min；与源逐位一致；`_cache_meta.json`）——v3 csi.npz 32MB/生产 0.27s 解压 → 随机 shuffle 下必须缓存；mmap 读 27ms/窗
+- 配置：`configs/sionna_har_v3.yaml`（raw）/`_db`（Δ(rt)，本矩阵主口径）/`_dev`（dev）——v3 路径 + cache_dir + num_workers 8
+- mat8：`export_har_env_pc_mat.py` 加 `--fc 5.5`（ITU P.2040 四参数式）→ `data/har_env_pc_mat_5g/`（400 间；σ concrete 0.1753 / brick 0.0313 / marble 0.0267 / wood 0.0292 / metal 1e7）
+- 冒烟：v2 回归（amp/reim 逐位一致、har_csi 256/32 与旧一致、stats 缓存同名）；v3 各臂形状（full 2048 / ant0 512 / mid128 1024 / ant0+mid128 256）；v3 downstream 2-epoch 五条（none/pc/pcmat8/shuffled/pplcnt）全过；stats 缓存已预建（`har_db_ant4_sc256_c5` / `har_db_mat8_ant4_sc256_c5` / `pplcnt_db_ant4_sc256_c5`）
+
+**批 1 矩阵（v3 点云条件化，db 口径 = Δ(rt)，full 臂，scratch_none 起点；8 条）**
+| run | 点云条件化 |
+|:--|:--|
+| V3HAR_scratch_none | 无（基线）|
+| V3HAR_scratch_pc | 3D 环境点云（env_pc xyz，400 间）|
+| V3HAR_scratch_pcshuf | 同 pc + eval 场景错配（反捷径）|
+| V3HAR_scratch_pcmat8 | 材质感知 8D 点云 @5.5GHz |
+| V3PPLCNT_scratch_none / _pc / _pcshuf / _pcmat8 | 同（pplcnt 看 macro）|
+
+**预注册判定**（chver4 锚点：har scratch pc−none = −2.8pp；pplcnt macro +2.0pp；mat8 vs pc = −4.7pp）：
+- **主判**：`scratch_pc − scratch_none`（har overall、pplcnt macro）**≥ +3pp 为有效**；<+3pp → 条件化负结论在 v3 仍成立
+- **反捷径**：`pcshuf ≪ pc` 才说明模型读点云内容
+- **材质升级**：`pcmat8 − pc ≥ +3pp` 才说明材质点云有价值
+
+**结果（2026-12-21，人工执行 8 条）**：
+
+| task | none | pc | pcshuf | pcmat8 |
+|:--|:--|:--|:--|:--|
+| har（overall / macro） | 0.508 / 0.491 | 0.511 / 0.481 | 0.494 / 0.457 | 0.496 / 0.470 |
+| pplcnt（overall / macro） | 0.756 / 0.497 | 0.749 / 0.519 | 0.726 / 0.494 | **0.797 / 0.545** |
+
+逐类（pplcnt，1p 72%）：none 1p 0.91 / 2p 0.40 / 3p 0.33 / 4p 0.35；pc 0.89 / 0.52 / 0.24 / 0.43；**pcmat8 0.95 / 0.40 / 0.32 / 0.52**；pcshuf 0.86 / 0.38 / 0.29 / 0.44。
+
+**判定（预注册兑现）**：
+- **主判（xyz 点云条件化）未过**：har pc−none = **+0.3pp**（overall，macro −1.0pp）；pplcnt **macro +2.1pp**（overall −0.7pp）——均 <+3pp → **条件化负结论在 v3（xyz 点云）上仍成立**（与 chver4 一致）。
+- **反捷径**：pcshuf−pc = −1.7pp（har）/ −2.3pp（pplcnt）——小幅下降、无坍塌 → 模型对点云内容依赖很弱，与"无增益"自洽。
+- **材质升级（mat8）混合信号、未过严判**：har −1.5pp（负）；pplcnt **overall +4.8pp（≥+3pp 过线）/ macro +2.7pp（<+3pp，差 0.3pp 未过线）**；对比 none 为 +4.1pp/+4.8pp。per-class 增益集中在 1p（0.91→0.95）与 4p（0.35→0.52）。train acc 也更高（0.956 vs none 0.938/pc 0.937）。**需复核**：mat8-shuffled 反捷径控制、多种子复现、输入列拆解（材质 6D vs 收发辐射列 I_tx/I_rx）。
+- 旁证：v3 绝对水平高于 chver4 锚点（har 0.508 vs 0.447；pplcnt macro 0.497 vs 0.388；**pplcnt 2p 召回 0.40 vs 0.19**——D88 预言的 v3 打开 2p 得到旁证，非本矩阵目的仅记）。
+
+### 13.20 HAR-only 续：v3 域内预训适配 + reim 冒烟（D90，2026-12-21；批 2 待运行）
+
+**背景**：人工指示"先不用考虑 pplcnt，只考虑 har 即可"。HAR scratch 轴（§13.19）已判负（pc−none +0.3pp / macro −1.0pp；mat8 −1.5pp；pcshuf −1.7pp）；HAR 剩余未在 v3 重测的轴 = **预训轴（D85 同款 ft/probe）** 与 **reim 表示（D87：chver4 上 HAR 最大正结果 +10.6pp，db 口径 0.553）**。
+
+**适配（全部 XRF55_HAR/，向后兼容）**：
+- `csi_jepa/sionna_har_v2_pc_data.py`：corpus +ant_mode/sc_mode/cache_dir；读 rf→n_sub/ula；`select_and_feat`（3D/4D 同入口）+`read_window`（rx01 mmap 缓存）；`scene_p1` 改 8 频带 over feat channels（v3: 2048/8=256 通道/带）
+- `pc_csi_pretrain_v2.py`：corpus 调用加 ant_mode/sc_mode/cache_dir + 打印预训几何
+- `configs/pc_jepa_v3har.yaml`：v3 路径 + cache_dir + channels 2048 / patch_c 256 / patch_t 30 → **(8,10)=80 tokens**，与 v3 下游逐位一致（近全量迁移）
+- 冒烟：预训 1 epoch（144 tokens = 64 pc + 80 CSI；model 8.37M / predictor 2.15M；~1.4–1.5 s/it → 60 ep ≈ 2h）；HAR reim 在 v3 冒烟通过（channels 4096, patch_c 512 → 80 tokens；`_reim_ant4_sc256_c5` stats 缓存已建）
+
+**修 bug（2026-12-21）**：预训 Dataset `_prod_csi` 的 LRU 驱逐判据写成 `len(cache) > cache_max_bytes`（条数比字节，永不驱逐）——v2 内存数组无后果，v3 换 mmap `.npy` 后每生产留一个 memmap 句柄 → epoch1 第 32 步 `OSError: Too many open files`。修复：mmap 模式不驻留句柄（每次现开；fd 4→4 验证）；非缓存路径改真字节 LRU。冒烟/重跑命令不变（`rm` 无需——PC_v3har 残目录只有 config/csv 表头，重跑同名即可）。
+
+**批 2 命令（HAR-only）**：
+1. `PC_v3har` 域内预训（~2h）：`pc_csi_pretrain_v2.py --config configs/pc_jepa_v3har.yaml --run-name PC_v3har`
+2. 预训轴 5 条（D85 同款）：ft `{none, pc, shuf}`（ckpt=PC_v3har）+ probe `{pc, none}`（ckpt=PC_pc_sionna）
+3. 可选 reim 2 条：`V3HAR_scratch_db_reim`（none）、`V3HAR_scratch_db_reim_pc`
+
+**预注册判据**：条件化（ft_pc − ft_none、probe_pc − probe_none）≥ +3pp；反捷径 ft_shuf ≪ ft_pc；预训红利 ft − scratch（v3 har scratch none 0.508）；reim：v3 reim vs v3 amp 0.508（D87 参考 +10.6pp），reim 域 pc−none。
+
+**结果（2026-12-21，人工执行：PC_v3har 60ep + 5 条下游；scratch_none 锚点 0.508/0.491）**：
+
+| run | overall / macro | 对照 |
+|:--|:--|:--|
+| PC_v3har 预训 | val ev 0.9975（健康收敛；loss 0.233→0.179） | transfer 339/0（全量迁移 ✓）|
+| V3HAR_ft_none | 0.523 / 0.515 | 预训红利 vs scratch_none：**+1.5pp / +2.4pp**（<+3pp，弱正） |
+| V3HAR_ft_pc | 0.523 / 0.487 | **ft_pc − ft_none = 0.0pp / −2.8pp** → 条件化无增益 |
+| V3HAR_ft_shuf | 0.532 / 0.510 | **ft_shuf > ft_pc（+0.9pp）** → 反捷径未过（无内容读取）|
+| V3HAR_probe_pc | 0.311 / 0.265 | probe 口径（PC_pc_sionna，transfer 324/15） |
+| V3HAR_probe_none | 0.331 / 0.285 | **probe_pc − probe_none = −2.1pp / −2.0pp** → 负 |
+
+**判定（HAR-only · v3 三轴齐备）**：
+- **预训红利**：ft_none − scratch_none = +1.5pp / +2.4pp（弱正、未达 +3pp）——PC_v3har 域内预训略有帮助（chver4 上同口径为 0.309 vs 0.447 = 负）；
+- **条件化**：三轴全部零到负——scratch pc−none +0.3pp / −1.0pp（§13.19）；**ft pc−none 0.0pp / −2.8pp**；**probe pc−none −2.1pp / −2.0pp**；
+- **反捷径**：scratch shuf −1.7pp、ft shuf +0.9pp（>pc）→ 均无点云内容读取迹象；
+- 结论：**"引入点云条件化给 HAR 带来增益"在 v3 上不成立**（三轴与 chver4 一致，负结论再次确认）。
+**HAR-only 待办**：可选 reim 2 条（`V3HAR_scratch_db_reim` / `_reim_pc`：chver4 reim 是 HAR 最大正结果 +10.6pp，v3 上尚未测）——是否跑由用户定；若 reim 在 v3 也有利，可再看 reim 域条件化。

@@ -45,6 +45,36 @@ def load_windows_index(win_dir=WIN_DIR):
     return by_prod
 
 
+def read_window(corpus, prod, t0):
+    "单窗原始 CSI（优先 rx01 mmap 缓存；与 sionna_har_v2_data.load_window_csi 同构）。"
+    cache = getattr(corpus, 'cache_dir', None)
+    if cache:
+        return np.load(os.path.join(cache, f'prod_{int(prod):05d}.npy'),
+                       mmap_mode='r')[int(t0):int(t0) + 300]
+    with np.load(os.path.join(corpus.seq_dir,
+                              f'prod_{int(prod):05d}', 'csi.npz')) as f:
+        return f['csi'][int(t0):int(t0) + 300]
+
+
+def select_and_feat(corpus, csi):
+    """窗口 CSI → 特征 (C, 300) f32（v2 3D 与 v3 4D 同一入口；amp 口径）。
+
+    与下游 sionna_har_v2_data.select_and_feat 同式样：取 rx0+rx1 → （4D 时按
+    ant_idx/sc_slice 选天线/子载波）→ |·| → 通道序 rx→ant→sc。"""
+    c = csi[:, :2]
+    if c.ndim == 4:
+        c = c[:, :, corpus.ant_idx, :]
+        c = c[..., corpus.sc_slice]
+    amp = np.abs(c).astype(np.float32)
+    feat = amp.reshape(amp.shape[0], -1).T
+    return np.ascontiguousarray(feat[:, :300].astype(np.float32))
+
+
+def feat_channels_of(corpus):
+    "特征通道数：2 RX × n_ant_sel × n_sc_sel。"
+    return 2 * corpus.n_ant_sel * corpus.n_sc_sel
+
+
 class SionnaHarV2PCSceneCorpus:
     """v2 生产的 PCSIJEPA 预训语料（duck-interface 同 PCSceneCorpus）。
 
@@ -54,8 +84,31 @@ class SionnaHarV2PCSceneCorpus:
 
     def __init__(self, seq_dir=SEQ_DIR, win_dir=WIN_DIR, env_dir=ENV_DIR,
                  train_frac=0.85, seed=3407, split='prod',
-                 include_test=False, max_prods=None):
+                 include_test=False, max_prods=None,
+                 ant_mode='all', sc_mode='full', cache_dir=None):
         self.seq_dir, self.win_dir, self.env_dir = seq_dir, win_dir, env_dir
+        self.ant_mode, self.sc_mode = ant_mode, sc_mode
+        self.cache_dir = cache_dir
+        # 几何（v3 4D：n_sub=256 / ula=4；v2 3D：128 / 1）——读首个生产 meta
+        self.chver, self.n_sub, self.n_ant = 1, 128, 1
+        try:
+            probe = os.path.join(seq_dir, 'prod_00000', 'meta.json')
+            if os.path.exists(probe):
+                with open(probe) as f:
+                    _m0 = json.load(f)
+                self.chver = int(_m0.get('chver', 1))
+                _rf = _m0.get('rf', {})
+                self.n_sub = int(_rf.get('n_subcarriers', 128))
+                self.n_ant = int(_rf.get('ula', 1))
+        except Exception:
+            pass
+        self.ant_idx = (np.arange(1) if (ant_mode == 'ant0' or self.n_ant == 1)
+                        else np.arange(self.n_ant))
+        self.n_ant_sel = len(self.ant_idx)
+        self.sc_slice = (slice(64, 192) if (sc_mode == 'mid128'
+                                            and self.n_sub == 256)
+                         else slice(None))
+        self.n_sc_sel = 128 if sc_mode == 'mid128' else self.n_sub
         self.by_prod = load_windows_index(win_dir)
         prods = sorted(self.by_prod.keys())
         if max_prods:
@@ -163,19 +216,17 @@ class SionnaHarV2PCSceneCorpus:
         wins = self.windows_of(s['prod'])
         vals = []
         for t0, w in wins[:4]:
-            with np.load(os.path.join(self.seq_dir,
-                                      f'prod_{s["prod"]:05d}', 'csi.npz')) as f:
-                csi = f['csi'][t0:t0 + 300]
-            amp = np.abs(csi[:, :2, :]).astype(np.float32)
-            amp = amp.reshape(amp.shape[0], -1).T           # (256, 300)
-            bands = amp.reshape(8, 32, amp.shape[1]).mean(axis=1)  # (8, 300)
+            csi = read_window(self, s['prod'], t0)
+            feat = select_and_feat(self, csi)               # (C, 300)
+            bands = feat.reshape(8, feat.shape[0] // 8,
+                                 feat.shape[1]).mean(axis=1)  # (8, 300)
             vals.append(bands.mean(axis=1))
         return np.asarray(np.mean(vals, axis=0), dtype=np.float32)[None, :]
 
 
 if torch is not None:
     class SionnaHarV2PCDataset(torch.utils.data.Dataset):
-        """逐窗口样本：csi (256,300) f32 幅度（raw 口径；与下游同布局）。"""
+        """逐窗口样本：csi (C,300) f32 幅度（raw 口径；与下游同布局；v3 C=2048）。"""
 
         def __init__(self, corpus, samples, cache_max_gb=6.0):
             self.corpus = corpus
@@ -185,6 +236,12 @@ if torch is not None:
             self._cache_max_bytes = int(cache_max_gb * 1e9)
 
         def _prod_csi(self, prod):
+            "返回该生产的 csi。缓存模式：mmap 每次现开、不驻留句柄（否则 3201 "
+            "个 memmap fd 触发 ulimit Too many open files）；非缓存：内存 LRU。"
+            cache = getattr(self.corpus, 'cache_dir', None)
+            if cache:                                    # v3 rx01 .npy（mmap 按需读）
+                return np.load(os.path.join(cache, f'prod_{prod:05d}.npy'),
+                               mmap_mode='r')            # (T,2,4,256) c64
             if prod in self._cache:
                 self._cache.move_to_end(prod)
                 return self._cache[prod]
@@ -193,8 +250,11 @@ if torch is not None:
             with np.load(path) as f:
                 csi = f['csi']                           # (T, n_rx, 128) c64
             self._cache[prod] = csi
-            if len(self._cache) > self._cache_max_bytes:
-                self._cache.popitem(last=False)
+            self._cache_bytes += int(csi.nbytes)
+            while (self._cache_bytes > self._cache_max_bytes
+                   and len(self._cache) > 1):
+                old_prod, old = self._cache.popitem(last=False)
+                self._cache_bytes -= int(old.nbytes)
             return csi
 
         def __len__(self):
@@ -205,10 +265,8 @@ if torch is not None:
             s = self.corpus.scenes[int(si)]
             t0, w = self.corpus.windows_of(s['prod'])[wi]
             csi = self._prod_csi(s['prod'])[int(t0):int(t0) + 300]
-            amp = np.abs(csi[:, :2, :]).astype(np.float32)      # (300,2,128)
-            amp = np.ascontiguousarray(
-                amp.reshape(amp.shape[0], -1).T)                # (256,300)
-            return {'csi': amp,
+            feat = select_and_feat(self.corpus, csi)             # (C, 300)
+            return {'csi': feat,
                     'label_xy': np.zeros(2, dtype=np.float32),
                     'scenario': int(si),
                     't_idx': int(wi),

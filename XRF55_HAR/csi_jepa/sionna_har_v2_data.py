@@ -79,17 +79,23 @@ class SionnaHarV2Corpus:
                  env_dir=ENV_DIR, train_frac=0.85, seed=3407, pc_balanced=False,
                  delta_baseline=False, room_holdout=0, input_mode='raw',
                  awgn_snr_db=None, pplid_base=False, baseline_source='rt',
-                 env_source='xyz', link_geom=False, input_repr='amp'):
+                 env_source='xyz', link_geom=False, input_repr='amp',
+                 ant_mode='all', sc_mode='full', cache_dir=None, mat_dir=None):
         assert task in TASKS, task
         assert input_mode in ('raw', 'dev', 'detrend'), input_mode
         assert baseline_source in ('rt', 'fm'), baseline_source
         assert env_source in ('xyz', 'mat8'), env_source
         assert input_repr in ('amp', 'reim'), input_repr
+        assert ant_mode in ('all', 'ant0'), ant_mode
+        assert sc_mode in ('full', 'mid128'), sc_mode
         self.task, self.seq_dir, self.env_dir = task, seq_dir, env_dir
         self.delta_baseline = bool(delta_baseline)   # Δcsi = 窗 − 空室基线（已知空室先验；仅诊断口径）
         self.baseline_source = baseline_source       # 'rt'=RT 空室基线（诊断）| 'fm'=代理预测（可部署，D86）
         self.env_source = env_source                 # 'xyz'=3D 条件化（旧）| 'mat8'=8D 材质辐射点云（D86 追加组）
         self.link_geom = bool(link_geom)             # D：[tx,rx0,rx1] 9 维拼分类头
+        self.ant_mode, self.sc_mode = ant_mode, sc_mode   # v3 4D：天线/子载波选择臂
+        self.cache_dir = cache_dir                   # v3 rx01 未压缩 .npy 缓存（mmap 读）
+        self.mat_dir = mat_dir
         self.fm_pred_dir = os.path.join(REPO, '..', 'data', 'fm_baseline_pred')
         self.room_holdout = int(room_holdout)        # >0 = 留房划分（未见房间泛化口径）
         self.pplid_base = bool(pplid_base)           # PI 基座级标签（合并 d0/d1 抽样；剔除近重复基座）
@@ -97,13 +103,28 @@ class SionnaHarV2Corpus:
         # 必须区分数据版本：D83b 事故 = 旧 chver3 缓存被 chver4 重跑复用，
         # 归一化统计与新数据失配（下游降幅被污染）
         self.chver = 1
+        self.n_sub, self.n_ant = 128, 1
         try:
             probe_meta = os.path.join(self.seq_dir, 'prod_00000', 'meta.json')
             if os.path.exists(probe_meta):
                 with open(probe_meta) as f:
-                    self.chver = int(json.load(f).get('chver', 1))
+                    _m0 = json.load(f)
+                self.chver = int(_m0.get('chver', 1))
+                _rf = _m0.get('rf', {})             # v3：n_subcarriers=256 / ula=4
+                self.n_sub = int(_rf.get('n_subcarriers', 128))
+                self.n_ant = int(_rf.get('ula', 1))
         except Exception:
             pass
+        assert sc_mode != 'mid128' or self.n_sub == 256, \
+            f'sc_mode=mid128 仅适用于 256 子载波数据（n_sub={self.n_sub}）'
+        # 选择臂派生（v3 4D 才实际生效；v2 3D 数据下为恒等：1 天线 × 128 SC）
+        self.ant_idx = (np.arange(1) if (ant_mode == 'ant0' or self.n_ant == 1)
+                        else np.arange(self.n_ant))
+        self.n_ant_sel = len(self.ant_idx)
+        self.sc_slice = (slice(64, 192) if (sc_mode == 'mid128'
+                                            and self.n_sub == 256)
+                         else slice(None))
+        self.n_sc_sel = 128 if sc_mode == 'mid128' else self.n_sub
         # input_mode 口径（train/serving 一致性：部署时必须同样可得）：
         #   'raw'     原始物理 CSI（静态场完美可记忆——D75 raw 域失败口径）
         #   'dev'     接收机等效观测层（har_receiver：栅格偏移+射频响应+相位；
@@ -220,13 +241,19 @@ class SionnaHarV2Corpus:
         te = idx[np.array([s['split'] == 'test' for s in self.samples])]
         return tr, te
 
+    def feat_channels(self):
+        "特征通道数：2 RX × n_ant_sel × n_sc_sel（amp）；reim ×2。v2：256 / 512。"
+        c = N_RX_USED * self.n_ant_sel * self.n_sc_sel
+        return c * 2 if self.input_repr == 'reim' else c
+
     def scene_env_points(self, scene_idx):
         "场景点云：xyz=房间 3D（xyz_fps 优先）；mat8=8D 材质辐射点云（D86 追加组）。"
         sc = self.scenes[scene_idx]
         if self.env_source == 'mat8':
             room, layout = sc['room'], sc['layout']
-            path = os.path.join(REPO, '..', 'data', 'har_env_pc_mat',
-                                f'scene_{room}.npz')
+            mat_dir = self.mat_dir or os.path.join(REPO, '..', 'data',
+                                                   'har_env_pc_mat')
+            path = os.path.join(mat_dir, f'scene_{room}.npz')
             with np.load(path) as f:
                 pts = np.asarray(f['xyz_mat_fps'], dtype=np.float32)   # (2048,6)
             b = self._fm_geometry(room, layout)                        # tx (3,), rx (7,3)
@@ -267,23 +294,72 @@ class SionnaHarV2Corpus:
             return np.asarray(f['csi'])
 
 
+def select_and_feat(corpus, csi):
+    """窗口 CSI（已变换）→ 特征 (C, 300) f32（v2 3D 与 v3 4D 同一入口）。
+
+    取 rx0+rx1 → （4D 时按 corpus.ant_idx / corpus.sc_slice 选天线/子载波）→
+    amp（|·|；通道序 rx→ant→sc）/ reim（per-(rx,ant) [re(SC), im(SC)]）。"""
+    c = csi[:, :N_RX_USED]
+    if c.ndim == 4:
+        c = c[:, :, corpus.ant_idx, :]
+        c = c[..., corpus.sc_slice]
+    if corpus.input_repr == 'reim':
+        parts = []
+        if c.ndim == 3:                                  # (T, 2, K)
+            for r in range(c.shape[1]):
+                parts += [c[:, r, :].real, c[:, r, :].imag]
+        else:                                            # (T, 2, A, K)
+            for r in range(c.shape[1]):
+                for a in range(c.shape[2]):
+                    parts += [c[:, r, a, :].real, c[:, r, a, :].imag]
+        feat = np.concatenate(parts, axis=1).T           # (C, T)
+    else:
+        amp = np.abs(c).astype(np.float32)               # (T, 2[, A], K)
+        feat = amp.reshape(amp.shape[0], -1).T           # (C, T) rx→ant→sc
+    return np.ascontiguousarray(feat[:, :T_CANON].astype(np.float32))
+
+
+def load_window_csi(corpus, sample):
+    "单窗原始 CSI 切片（stats 用；优先 rx01 mmap 缓存；仅含 delta 基线减法）。"
+    s = sample
+    cache = getattr(corpus, 'cache_dir', None)
+    if cache:
+        path = os.path.join(cache, f"prod_{s['prod']:05d}.npy")
+        csi = np.load(path, mmap_mode='r')[s['t0']:s['t0'] + T_CANON]
+    else:
+        path = os.path.join(corpus.seq_dir, f"prod_{s['prod']:05d}", 'csi.npz')
+        with np.load(path) as f:
+            csi = f['csi'][s['t0']:s['t0'] + T_CANON]
+    if corpus.delta_baseline:
+        base = corpus.baseline_csi(s['room'], s['layout'])
+        if base.shape[0] != csi.shape[1]:                # 缓存只载 rx0+rx1
+            base = base[:csi.shape[1]]
+        csi = csi - base[None]
+    return csi
+
+
 class V2WindowDataset(torch.utils.data.Dataset):
-    "样本 = dict(csi (256,300) f32 幅度, label, scenario, scene_key, prod, t0)。"
+    "样本 = dict(csi (C,300) f32 特征, label, scenario, scene_key, prod, t0)。"
 
     def __init__(self, corpus: SionnaHarV2Corpus, indices, cache_prods=64):
         self.corpus = corpus
         self.indices = np.asarray(indices, dtype=np.int64)
-        self._cache = OrderedDict()                       # 生产级 LRU（Deflated 4.3MB/生产）
-        self._base_cache = {}                             # 基线 (7,128)，每 (room,layout) 7KB 全缓存
+        self._cache = OrderedDict()                       # 生产级 LRU
+        self._base_cache = {}                             # 基线，每 (room,layout) 全缓存
         self._cap = cache_prods
 
     def _prod_csi(self, prod):
         if prod in self._cache:
             self._cache.move_to_end(prod)
             return self._cache[prod]
-        path = os.path.join(self.corpus.seq_dir, f'prod_{prod:05d}', 'csi.npz')
-        with np.load(path) as f:
-            csi = f['csi']                                # (T,7,128) c64
+        cache = getattr(self.corpus, 'cache_dir', None)
+        if cache:                                         # v3 rx01 .npy（mmap 按需读）
+            path = os.path.join(cache, f'prod_{prod:05d}.npy')
+            csi = np.load(path, mmap_mode='r')            # (T,2,4,256) c64
+        else:
+            path = os.path.join(self.corpus.seq_dir, f'prod_{prod:05d}', 'csi.npz')
+            with np.load(path) as f:
+                csi = f['csi']                            # (T,7[,4],K) c64
         self._cache[prod] = csi
         if len(self._cache) > self._cap:
             self._cache.popitem(last=False)
@@ -307,30 +383,17 @@ class V2WindowDataset(torch.utils.data.Dataset):
             bkey = (s['room'], s['layout'])
             if bkey not in self._base_cache:
                 self._base_cache[bkey] = self.corpus.baseline_csi(*bkey)
-            csi = csi - self._base_cache[bkey][None, :, :]   # (300,7,128) 全宽广播
+            base = self._base_cache[bkey]
+            if base.shape[0] != csi.shape[1]:             # 缓存只载 rx0+rx1
+                base = base[:csi.shape[1]]
+            csi = csi - base[None]                         # 3D/4D 全宽广播
         if self.corpus.awgn_snr_db is not None:
             if ROOT not in sys.path:
                 sys.path.insert(0, ROOT)
             from sionna_gen.har_receiver import add_awgn, window_rng
             rng = window_rng(s['prod'], s['t0'], seed=777)   # 噪声种子独立于观测层
             csi = add_awgn(csi, self.corpus.awgn_snr_db, rng)
-        if self.corpus.input_repr == 'reim':
-            # 复数线性表示：rx-major [re|im]——相位信息完整携带（D87 相位探针）
-            feats = []
-            for r in range(N_RX_USED):
-                c = csi[:, r, :]
-                feats.append(c.real)
-                feats.append(c.imag)
-            feat = np.concatenate(feats, axis=1).T        # (512,T)
-            return {'csi': np.ascontiguousarray(
-                        feat[:, :T_CANON].astype(np.float32)),
-                    'label': s['label'],
-                    'scenario': self.corpus.scene_id[s['key']],
-                    'scene_key': s['key'],
-                    'prod': s['prod'], 't0': s['t0']}
-        amp = np.abs(csi[:, :N_RX_USED, :]).astype(np.float32)   # (300,2,128)
-        amp = amp.reshape(amp.shape[0], -1).T                    # (256,300) rx-major
-        return {'csi': np.ascontiguousarray(amp[:, :T_CANON]),
+        return {'csi': select_and_feat(self.corpus, csi),
                 'label': s['label'],
                 'scenario': self.corpus.scene_id[s['key']],
                 'scene_key': s['key'],

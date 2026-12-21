@@ -249,3 +249,18 @@ PROJECT_LOG §12.4（预注册）。
 | `csi_jepa/fm_baseline.py` + `train_fm_baseline.py`（修正） | fm 语料 twin/new 分池（twin=v2 下游房间，不进代理训练，仅预测 dump）；features/target 改实例字典口径；dump 打包修正（误将 (7,2,128) 实数数组当基线——修正为 (7,128) c64） |
 
 结果（PROJECT_LOG §13.17/§13.16b）：D87 reim 探针——pplcnt 2p 0.17（主判失败：2p 表示层上限实锤关闭）但 **HAR 0.553/0.540（+10.6/+13.2pp，动态类大规模复活）**；dev+reim 塌缩 0.133（增益不可部署）；reim 条件化中性（第三表示域确认）。D88 上界探针——五观测量 AUROC 0.52–0.66，**2p 构造性缺失实锤**（显著遮挡径数 2p 均值 4× 但 placement 方差淹没；能量比 d'=0.01）。支撑 v3 ①人体保真度升级优先级最高。
+
+### 13h. v3（chver=5）训练机适配 + HAR 点云条件化复核 + PC_v3har 域内预训（D89–D90，2026-12-21）
+
+| 文件 | 内容 |
+|:--|:--|
+| `XRF55_HAR/build_v3_cache.py`（新） | v3 rx01 派生缓存：3756 生产 `(T,2,4,256)` c64 未压缩 .npy → `sionna_har_dataset_v3/rx01_cache/`（34.4GB，/mnt；与源逐位一致，`_cache_meta.json`）——v3 csi.npz 32MB/生产 0.27s 解压，随机 shuffle 下必须缓存；mmap 读 27ms/窗 |
+| `XRF55_HAR/csi_jepa/sionna_har_v2_data.py`（扩维） | 4D CSI 支持：corpus 增 `ant_mode`(all/ant0)/`sc_mode`(full/mid128)/`cache_dir`/`mat_dir`；从 meta rf 读 n_subcarriers/ula；`feat_channels()`；共享 `select_and_feat()`（3D/4D 同入口，v2 逐位不变）；`load_window_csi()`；mmap 缓存；delta `baseline[None]` 广播 |
+| `XRF55_HAR/sionna_har_v2_downstream.py`（适配） | `--ant-mode/--sc-mode`；`hcg` 自动几何（channels=feat_channels，patch_c=channels//8 → v3 full 2048/256，grid (8,10)=80 tokens）；stats 缓存 `_ant{n}_sc{m}`（v3→`_c5`）；results.json 记 ant_mode/sc_mode |
+| `XRF55_HAR/export_har_env_pc_mat.py`（扩） | ITU P.2040 四参数式 + `--fc 2.452/5.5` + `--rooms-from v3` → `data/har_env_pc_mat_5g/`（400 间；σ concrete 0.1753 / brick 0.0313 / marble 0.0267 / wood 0.0292 / metal 1e7） |
+| `XRF55_HAR/configs/sionna_har_v3{,_db,_dev}.yaml`（新） | v3 三口径配置（raw / Δ(rt) 主口径 / dev）：v3 路径 + cache_dir + num_workers 8 |
+| `XRF55_HAR/configs/pc_jepa_v3har.yaml`（新） | v3 域内预训配置（channels 2048 / patch_c 256 / patch_t 30 → 80 tokens，与下游逐位一致） |
+| `XRF55_HAR/csi_jepa/sionna_har_v2_pc_data.py` + `pc_csi_pretrain_v2.py`（扩维） | 预训 loader 支持 4D/cache/ant/sc；`read_window`（mmap）；`scene_p1` 8 频带 over feat channels；**修 fd 泄漏**：mmap 模式不驻留 memmap 句柄（原 LRU 判据 `len>bytes` 永不驱逐 → 3201 fd → Too many open files），非缓存路径改真字节 LRU |
+| `PROJECT_LOG.md` §13.19–13.20 | v3 适配实测 + HAR-only 条件化矩阵（scratch/ft/probe 三轴）判读 |
+
+**结果（PROJECT_LOG §13.19–13.20）**：v3 点云条件化 HAR 三轴全部零到负——scratch pc−none +0.3pp/−1.0pp（mat8 −1.5pp、shuf −1.7pp）；ft（PC_v3har）pc−none 0.0pp/−2.8pp（shuf +0.9pp > pc）；probe（PC_pc_sionna）pc−none −2.1pp/−2.0pp。预训红利 ft_none − scratch_none = +1.5pp/+2.4pp（弱正）。PC_v3har 60ep：val ev 0.9975（健康），transfer 339/0。旁证：v3 绝对水平高于 chver4 锚点（har 0.508 vs 0.447；pplcnt macro 0.497 vs 0.388；2p 召回 0.40 vs 0.19）。
