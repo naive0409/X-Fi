@@ -185,6 +185,7 @@ sionna_dataset
 sionna_dataset.tar*
 sionna_har_dataset
 sionna_har_dataset_v2
+sionna_har_dataset_v3
 
 # Train Shell Script
 XRF55_HAR/_*.sh

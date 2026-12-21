@@ -710,18 +710,29 @@ def run_production(spec, cfg, characters, verbose=True):
         bps = [np.load(os.path.join(bd, 'body_points.npy')) for bd in bake_dirs]
     T = min(b.shape[0] for b in bps)
     t1 = time.perf_counter()
+    # 天线维归一：基线 (n_rx, n_ant, F)（chver4 时 n_ant=1，存盘为 (n_rx, F)）
+    F_n = len(freqs)
+    base_csi = base['csi'].reshape(n_rx, -1, F_n)
+    n_ant = base_csi.shape[1]
+    base_spec = base['csi_spec'].reshape(n_rx, n_ant, F_n)
+    base_los = base['los_csi'].reshape(n_rx, n_ant, F_n)
     if strong:
         csi_rt, t_rt = solve_frames(scene_xml, bake_dirs, lay, prod_dir,
-                                    sps=cfg.rt_sps, verbose=False)
-        csi = csi_rt[:T] + (base['csi'] - base['csi_spec'])[None, :, :]
+                                    sps=cfg.rt_sps, verbose=False,
+                                    fc_hz=cfg.rf_fc_hz, n_sub=cfg.rf_n_sub,
+                                    ula=cfg.rf_ula)
+        csi_rt = np.asarray(csi_rt).reshape(T, n_rx, n_ant, F_n)[:T]
+        csi = csi_rt + (base['csi'].reshape(n_rx, n_ant, F_n)
+                        - base_spec)[None, :, :, :]
         for pi in range(len(bps)):
             for ri, r in enumerate(base['rx']):
                 att = los_blockage_series(base['tx'], r, bps[pi][:T])
-                csi[:, ri, :] += np.outer(att - 1.0, base['los_csi'][ri])
+                csi[:, ri, :, :] += np.outer(
+                    att - 1.0, base_los[ri][0]).reshape(T, n_ant, F_n)
         timing_rt = {'rt_s': round(time.perf_counter() - t1, 2),
                      'per_frame_ms': t_rt.get('per_frame_ms')}
     else:
-        csi = np.broadcast_to(base['csi'], (T, n_rx, len(freqs))).copy()
+        csi = np.broadcast_to(base_csi, (T, n_rx, n_ant, F_n)).copy()
         paths_data = (load_baseline_paths(cfg, inst, scene_xml)
                       if cfg.path_occlusion else None)
         if paths_data is None and cfg.path_occlusion and verbose:
@@ -729,18 +740,17 @@ def run_production(spec, cfg, characters, verbose=True):
         for pi in range(len(bps)):
             a_body = body_area(placements[pi]['identity'], characters, cfg)
             for ri, r in enumerate(base['rx']):
-                csi[:, ri, :] += body_channel_model(
+                csi[:, ri, :, :] += body_channel_model(
                     base['tx'], r, bps[pi][:T], freqs,
-                    los_csi=base['los_csi'][ri], a_body=a_body,
+                    los_csi=base_los[ri][0], a_body=a_body,
                     body_fidelity=cfg.body_fidelity,
-                    cal_d=cfg.body_diffuse_cal)
+                    cal_d=cfg.body_diffuse_cal)[:, None, :]
                 if paths_data is not None:
                     from sionna_gen.har_channel import path_occlusion_perturb
-                    csi[:, ri, :] += path_occlusion_perturb(
+                    csi[:, ri, :, :] += path_occlusion_perturb(
                         base['tx'], r, paths_data['a'][ri],
                         paths_data['tau'][ri], paths_data['vert'][ri],
-                        bps[pi][:T], freqs)
-            csi = csi  # 遮挡调制与天线维兼容（per-RX 切片后形状不变）
+                        bps[pi][:T], freqs)[:, None, :]
         timing_rt = {'model_s': round(time.perf_counter() - t1, 2)}
 
     # QC（快路径：几何未变，沿用旧 QC 记录）
@@ -1100,7 +1110,7 @@ def phase_produce(cfg, worker=None, limit=None, verbose=True):
             ok, qc, _ = run_production(s, cfg, characters, verbose=verbose)
         except Exception as ex:
             # 单生产崩溃不拖垮 worker（D83b occ 首跑 12 worker 逐个全崩的教训）
-            print(f'[fail] prod_{s["seq_id"]:05d} 异常: {ex!r:.120}', flush=True)
+            print(f'[fail] prod_{s["seq_id"]:05d} 异常: {ex!r:.300}', flush=True)
             n_fail += 1
             continue
         n_ok += int(ok)

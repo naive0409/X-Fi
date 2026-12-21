@@ -41,7 +41,7 @@ rf_fc_hz: 5.5e+9                  # ② 802.11ac UNII 80MHz 中心群内（记�
 rf_n_sub: 256                    # ④ 80MHz
 rf_ula: 4                        # ③ 每 RX 4 元 ULA（λ/2）
 body_fidelity: patch_diffuse     # ① 阶段 0b 验证通过
-body_diffuse_cal: 8e-4           # 漫散射 subordinate（≈0.3× specular）
+body_diffuse_cal: 8.0e-4         # 漫散射 subordinate（≈0.3× specular；须带小数点否则 YAML 解析为 str）
 channel_version: 5
 # G1 fm v3（阶段 2）
 fm_n_rooms: 1000

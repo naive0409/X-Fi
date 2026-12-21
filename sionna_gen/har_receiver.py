@@ -88,9 +88,12 @@ def add_awgn(csi, snr_db, rng):
 def apply_receiver_layer(csi, rng, freq_jitter=1.5, resp_sigma_db=2.0,
                          phase_ops=True, gain_jitter_db=0.0,
                          awgn_snr_db=None):
-    """接收机等效观测层。csi (T, n_rx, K) complex → 同形 complex64。
+    """接收机等效观测层。csi (T, n_rx[, n_ant], K) complex → 同形 complex64。
 
     每窗调用一次（rng = window_rng(prod, t0)）；跨窗独立 = 独立捕获会话。
+    v3 起 CSI 带 ULA 天线维（(T, n_rx, n_ant, K)）——每 (RX, 天线) 视作独立
+    接收链，W(f)/相位/增益逐链独立抽取；抽取顺序 = RX 优先、天线次之，故
+    3-D 输入（v2 口径）行为与旧版逐位一致。
     freq_jitter: 子载波栅格偏移上限（bin）；resp_sigma_db: W(f) dB 均匀
     尺度；phase_ops: 相位口径（幅度模型无感，开启无害）；gain_jitter_db:
     每 RX 增益抖动（channel_std 口径基本归一化掉，默认关）；awgn_snr_db:
@@ -98,18 +101,22 @@ def apply_receiver_layer(csi, rng, freq_jitter=1.5, resp_sigma_db=2.0,
     """
     out = np.asarray(csi, dtype=np.complex128)
     n_rx = out.shape[1]
+    n_ant = out.shape[2] if out.ndim == 4 else 1
     K = out.shape[-1]
     if freq_jitter > 0:
         out = _shift_freq(out, float(rng.uniform(-freq_jitter, freq_jitter)))
     for ri in range(n_rx):
-        if resp_sigma_db > 0:
-            out[:, ri, :] *= _smooth_response(rng, K,
-                                              sigma_db=resp_sigma_db)[None, :]
-        if phase_ops:
-            out[:, ri, :] = _phase_ops_single(out[:, ri, :], rng)
-        if gain_jitter_db > 0:
-            out[:, ri, :] *= 10 ** (rng.uniform(-gain_jitter_db,
-                                                gain_jitter_db) / 20.0)
+        for ai in range(n_ant):
+            sl = ((slice(None), ri, slice(None)) if out.ndim == 3
+                  else (slice(None), ri, ai))
+            if resp_sigma_db > 0:
+                out[sl] *= _smooth_response(rng, K,
+                                            sigma_db=resp_sigma_db)[None, :]
+            if phase_ops:
+                out[sl] = _phase_ops_single(out[sl], rng)
+            if gain_jitter_db > 0:
+                out[sl] *= 10 ** (rng.uniform(-gain_jitter_db,
+                                              gain_jitter_db) / 20.0)
     if awgn_snr_db is not None:
         out = add_awgn(out, float(awgn_snr_db), rng)
     return out.astype(np.complex64)

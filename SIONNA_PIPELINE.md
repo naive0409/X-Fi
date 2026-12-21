@@ -888,3 +888,105 @@ CUDA_VISIBLE_DEVICES=<N> python -m sionna_gen.har_build \
     --config sionna_gen/har_esp32_v2.yaml --phase baselines-fm \
     --baselines-shard K/16     # 断点续跑；完成后 --phase baselines-fm-manifest
 ```
+
+
+## ⚡ Phase HAR v3：四开关 RF 升级（chver=5，2026-12-21 交付）
+
+### 背景（D88 收束后的既定路线）
+
+D88 证明 2p 在 v2 构造下**构造性缺失**（表示层"求和阴影饱和"），并确认：
+① 人体保真度升级（漫散射）优先级最高；②③④（5GHz/ULA/80MHz）按原计划
+并行——改善精细动态类与角度/时延分辨。v3 = 四项独立开关一次升级、chver=5，
+**采样矩阵与 v2 逐位一致**（同 seed_base → 同 3756 生产 → 单参数消融可归因；
+v2/chver4 保留作对照臂）。规格：`har_esp32_v3.yaml`；数据集说明：
+`sionna_har_dataset_v3/README.md`。
+
+| 开关 | v2 (chver4) | v3 (chver5) |
+|---|---|---|
+| ① body_fidelity | off | patch_diffuse（确定性逐面片相位漫散射，subordinate cal 8.0e-4） |
+| ② fc | 2.452 GHz | 5.5 GHz（802.11ac UNII） |
+| ③ RX 天线 | 单天线 | 每 RX 4 元 ULA（λ/2，synthetic_array） |
+| ④ 带宽 | 40 MHz / 128 SC | 80 MHz / 256 SC（SCS 312.5 kHz 不变） |
+
+CSI 形状 (T, 7, 4, 256) c64；基线三件套同构 (7,4,256)；`spec_fp` 含
+chver=5（与 v2 产物不互认）。TX 保持单天线；LOS 阻挡/多径遮挡机制不变。
+
+### 阶段 0b：漫散射时间相干探针（预注册）
+
+判据：确定性逐面片相位漫散射须 (a) 时间相干（同面片相位随帧连续——区别于
+D81 已证伪的逐帧独立 MC diffuse 噪声）、(b) 随体速度单调去相关、(c) 优于
+同幅度独立噪声对照。探针 `probe_diffuse_coherence.py` 三项全过 →
+`body_fidelity='patch_diffuse'` 落地（`har_channel.py::patch_diffuse_csi`，
+seed 20261220；每面片相位 = seed+面片号 确定性派生）。
+
+### 阶段 0c：ITU P.2040 @5.5 GHz 打印（sionna rt 自带实现）
+
+concrete εr 5.24 / σ 0.175；brick 3.91 / 0.031；marble 7.07 / 0.027；
+floorboard 3.66 / 0.044（表内最低段 50–100 GHz，取最近段——sionna 求解器
+行为）；metal PEC。εr 全部不随 f 变（b=0），σ 上调 → 材质域随机化逻辑
+无需改动。数据集 README §4 存档。
+
+### 阶段 2：baselines_fm v3（代理基线扩产，同 G1 规格）
+
+G1 规格的 v3 口径重跑：**10,800 实例**（v2 400 间孪生 800 + 新房间池 1000
+间×10 布局，与下游 400 间零相交），形状全部 (7,4,256)，mat_jitter=0，
+`manifest.json` settings 块含四开关状态（fc_hz 5.5e9 / n_subcarriers 256 /
+ula 4 / channel_version 5）。验收 G1 §5 全过。实测 6 分片 ×1800，
+**0.67 h/分片（异常 0，wall ~40 min）**——D89d 转换提速后反超 v2 的 68 min。
+
+### 阶段 3：生产重生成（3756，chver=5，2026-12-21 交付）
+
+fast-path 复用 v2 烘焙（body_points/joints 逐位一致 → 单参数消融成立），
+plan 用到的 793 个 (room,layout) 基线懒解覆盖零缺失。实测 **12 worker ×
+313 生产，1.25–1.28 h/worker（异常 0，wall ~1.4 h）**；GPU0 被他进程占用
+~14 GB 时降为 3+9 分卡规避 OOM。QC（全量 CSI 扫描）：3756 全交付、全部
+(·,7,4,256) c64、无 NaN/Inf、窗 23,268（索引去重后与 meta 一致）、
+PASS 3298 / 记录项 458（唯一类型"人体入地"，与 v2 同源同数）。
+**`plan.json` 与 v2 MD5 逐位一致（f1f3ab55d00d）——采样矩阵与 worker
+分配完全相同，消融对齐的根基。** 磁盘 ~110 GB。
+首晚失败运行残留的 bake_p* 目录（~2 TB PLY 帧；fast 路径本无烘焙）已全量
+清理——v3 生产目录口径 = v2 同构 4 文件（csi/meta/joints/body_points）。
+
+### D89 事故链（复现须知——四条教训）
+
+1. **D89b/c RF 漏参**：baseline_solve/baseline_paths_solve/phase_baselines_fm
+   未透传 fc_hz/n_sub/ula，静默按 chver4 口径求解——fm 10,800 (7,128) 文件
+   与生产懒解基线全部作废重解。教训：**新增 config 开关必须逐调用点核对透传**
+   （冒烟验证形状 ≠ 既有文件口径正确——旧文件会被无指纹缓存复用）。
+2. **基线缓存无指纹**：load_or_solve_baseline/load_baseline_paths 只查文件
+   存在性，不校验口径——46 个修复前 (7,1,128) 基线混存。教训：口径变更
+   后按形状全量扫描缓存；长期修 = 缓存 npz 记录 spec 指纹。
+3. **YAML 科学计数法陷阱**：PyYAML 将 `8e-4`/`5.5e9`（不带小数点）解析为
+   **字符串**——cal_d='8e-4' 深入到 patch_diffuse 内才崩（float×str
+   TypeError）。修复 = yaml 写 `8.0e-4` + load_har_config 按 dataclass
+   字段标注强制类型转换。教训：**任何新 YAML 数值字段必须带小数点**；
+   `[fail]` 截断已放宽 120→300 字符（本次事故中被掩盖真因一轮）。
+4. **cir→csi 性能**：天线×子载波扩容后朴素转换 2 min/实例 → 幅度剪枝 +
+   逐 (rx,ant) complex64 转换后 3 s（D89d）。
+
+### 观测层与下游适配
+
+`har_receiver.py::apply_receiver_layer` 已扩维：(T, n_rx[, n_ant], K) 双口径
+——每 (RX, 天线) 独立接收链（W(f)/相位/增益逐链抽取），3-D 输入与 v2 逐位
+一致（回归测试通过）。**下游 corpus（XRF55_HAR/csi_jepa/sionna_har_v2_data.py）
+仍为 v2 三维口径**——训练机锚点矩阵运行前需扩维适配（天线策略待定：ant0
+最贴 v2 / 全 28 链 rx-major）+ 256 SC 的 tokenizer 配置；chver 读取逻辑
+已存在（96–104 行），channel_std 缓存名会自动区分。
+
+### 复现
+
+```bash
+PY=/home/wr/.conda/envs/sionna/bin/python
+CFG=sionna_gen/har_esp32_v3.yaml
+DS=sionna_har_dataset_v3
+$PY -m sionna_gen.har_build --config $CFG --plan
+# 阶段 2 fm（6 分片）：
+$PY -m sionna_gen.har_build --config $CFG --phase baselines-fm --baselines-shard K/6
+$PY -m sionna_gen.har_build --config $CFG --phase baselines-fm-manifest
+# 阶段 3 生产（12 LPT worker；GPU0 被占时 3+9 分卡）：
+for k in {0..11}; do
+  g=1; [ $k -lt 3 ] && g=0    # 或按 nvidia-smi 现场调整
+  CUDA_VISIBLE_DEVICES=$g nohup $PY -m sionna_gen.har_build --config $CFG \
+      --phase produce --worker $k > $DS/worker_s3_$k.log 2>&1 &
+done
+```

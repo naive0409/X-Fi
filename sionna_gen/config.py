@@ -215,6 +215,19 @@ def load_har_config(path=None):
             raise KeyError(f'未知配置键: {sorted(unk)}')
         for k, v in over.items():
             setattr(cfg, k, v)
+        # 类型护栏：YAML 将 8e-4 / 5.5e9 这类无小数点科学计数法解析为 str
+        # （v3 曾因此 cal_d='8e-4' 在 patch_diffuse 内 float×str 崩溃），
+        # 按 dataclass 字段标注把 str 数值强制转换回 float/int。
+        ann = {f.name: f.type for f in fields(HarGenConfig)}
+        for k, v in vars(cfg).items():
+            t = str(ann.get(k, ''))
+            try:
+                if 'float' in t and isinstance(v, str):
+                    setattr(cfg, k, float(v))
+                elif 'int' in t and isinstance(v, str):
+                    setattr(cfg, k, int(float(v)))
+            except (TypeError, ValueError):
+                pass
     return cfg
 
 
