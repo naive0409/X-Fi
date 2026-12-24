@@ -157,7 +157,13 @@ def main():
     parser.add_argument('--pretrained', type=str, default=None)
     parser.add_argument('--scene-mode', type=str, default=None,
                         choices=['pc', 'onehot', 'shuffled', 'none'])
+    parser.add_argument('--max-scenes', type=int, default=None,
+                        help='sionna 场景子集（前 N 个 scene_*；快速实验用；缺省 '
+                             'config data.max_scenes / 全量）')
     parser.add_argument('--epochs', type=int, default=None)
+    parser.add_argument('--train-seed', type=int, default=None,
+                        help='训练随机种子（初始化/shuffle/dropout）；缺省=config '
+                             'seed；划分始终由 config seed 固定（多种子复核用）')
     parser.add_argument('--label-fraction', type=float, default=1.0)
     parser.add_argument('--limit-train-batches', type=int, default=0)
     parser.add_argument('--head-arch', type=str, default='pool', choices=list(HEADS))
@@ -175,7 +181,9 @@ def main():
 
     device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
     print(f'Available downstream resources: {device}; method = {args.method}')
-    torch.manual_seed(cfg['seed'])
+    train_seed = int(args.train_seed if args.train_seed is not None
+                     else cfg.get('train_seed', cfg['seed']))
+    torch.manual_seed(train_seed)
 
     run_name = (args.run_name or datetime.now().strftime('%Y%m%d_%H%M%S')).replace(os.sep, '_')
     run_dir = os.path.join(cfg['log']['save_dir'], run_name)
@@ -203,15 +211,20 @@ def main():
                 model_cfg['scene_mode'] = 'pc'
                 print("embedded scene_mode 'shuffled' -> 'pc' (model body is pc)")
             print(f"architecture from checkpoint ({args.pretrained}, epoch {ckpt.get('epoch')})")
-    if args.scene_mode is not None and args.method in ('fp_probe', 'fp_finetune'):
+    if args.scene_mode is not None:
         model_cfg['scene_mode'] = 'pc' if args.scene_mode == 'shuffled' else args.scene_mode
         print(f'scene_mode overridden to {args.scene_mode}')
     eval_scene_perm = (args.scene_mode == 'shuffled')
 
     dc = cfg['data']
+    max_scenes = (args.max_scenes if args.max_scenes is not None
+                  else dc.get('max_scenes'))
     corpus = PCSceneCorpus(rooms10_root=args.rooms10_root or dc.get('rooms10_root'),
                            sionna_root=args.sionna_root or dc.get('sionna_root'),
-                           env_cache=dc.get('env_cache'), snr_tier=dc.get('snr_tier', 20))
+                           env_cache=dc.get('env_cache'), snr_tier=dc.get('snr_tier', 20),
+                           max_scenes=max_scenes)
+    if max_scenes:
+        print(f'max_scenes={max_scenes}（快速子集）')
     train_idx, test_idx, split_note = corpus.split(
         dc['split'], test_scenes=args.test_scenes or dc.get('test_scenes'))
     print(f"split={dc['split']} ({split_note}): train {len(train_idx)} / test {len(test_idx)}")
@@ -238,11 +251,51 @@ def main():
                                                seed=cfg['seed'] + 11)
         print(f'label fraction {args.label_fraction}: {len(train_idx)} labeled samples')
 
+    # ---- input channel_std 统计量（scratched/finetuned 全部臂共用同一统计；
+    # 缓存复用；D92b 之后新定位实验启用 data.use_channel_stats: true）
+    if dc.get('use_channel_stats', False):
+        cache = dc.get('channel_stats_cache')
+        if cache and os.path.exists(cache):
+            with np.load(cache) as f:
+                mean, std = f['mean'].astype(np.float32), f['std'].astype(np.float32)
+            print(f'channel_stats: 读取缓存 {cache} mean={mean.round(4)} '
+                  f'std={std.round(4)}')
+        else:
+            from csi_jepa.pc_data import _csi_rows
+            by_scene = {}
+            for si, t in train_idx:
+                by_scene.setdefault(int(si), []).append(int(t))
+            ids = sorted(by_scene)
+            step = max(1, len(ids) // 200)          # 至多 ~200 场景
+            sel = ids[::step]
+            s1 = np.zeros(2, dtype=np.float64)
+            s2 = np.zeros(2, dtype=np.float64)
+            n = 0
+            for si in sel:
+                rows, _ = _csi_rows(corpus.scenes[si]['csi_path'], corpus.snr_tier)
+                x = rows[np.asarray(by_scene[si])]     # (N,2,256)
+                s1 += x.sum(axis=(0, 2), dtype=np.float64)
+                s2 += (x.astype(np.float64) ** 2).sum(axis=(0, 2))
+                n += x.shape[0] * x.shape[2]
+            mean = (s1 / n).astype(np.float32)
+            std = np.sqrt(np.maximum(s2 / n - (s1 / n) ** 2, 1e-12)).astype(np.float32)
+            print(f'channel_stats: 现算 {len(sel)} 场景 mean={mean.round(4)} '
+                  f'std={std.round(4)}')
+            if cache:
+                np.savez(cache, mean=mean, std=std)
+        m_t = torch.as_tensor(mean).view(1, 2, 1).to(device)
+        s_t = torch.as_tensor(std).view(1, 2, 1).to(device)
+        encoder.tokenizer.set_input_stats(m_t, s_t)
+
     n_workers = int(dc.get('num_workers', 4))
+    # 独立 generator：shuffle 顺序只由 seed 决定，pc/none/onehot 三臂严格同数据序
+    train_gen = torch.Generator()
+    train_gen.manual_seed(train_seed + 1234)
     train_loader = DataLoader(PCDataset(corpus, train_idx,
                                         cache_max_gb=dc.get('cache_max_gb', 6)),
                               batch_size=dc['train_batch_size'], shuffle=True,
-                              num_workers=n_workers, collate_fn=pc_collate)
+                              num_workers=n_workers, collate_fn=pc_collate,
+                              generator=train_gen)
     test_loader = DataLoader(PCDataset(corpus, test_idx,
                                        cache_max_gb=dc.get('cache_max_gb', 6)),
                              batch_size=dc['test_batch_size'], shuffle=False,
@@ -250,7 +303,7 @@ def main():
 
     head = HEADS[args.head_arch](int(model_cfg['dim'])).to(device)
     print(f'head arch: {args.head_arch}')
-    torch.manual_seed(cfg['seed'] + 100)
+    torch.manual_seed(train_seed + 100)
     finetuning = args.method in ('fp_finetune', 'fp_scratch')
     stage = cfg['finetune'] if finetuning else cfg['linear_probe']
     for p in encoder.parameters():
@@ -280,6 +333,13 @@ def main():
             return 0.5 * (1.0 + np.cos(np.pi * p))
 
         scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
+    grad_clip = float(stage.get('grad_clip', 0.0))
+    if grad_clip > 0:
+        print(f'grad_clip={grad_clip}')
+        clip_params = [p for p in list(encoder.parameters()) + list(head.parameters())
+                       if p.requires_grad]
+    else:
+        clip_params = None
 
     for epoch in range(stage['epochs']):
         encoder.train() if finetuning else encoder.eval()
@@ -298,6 +358,8 @@ def main():
                 continue
             optimizer.zero_grad()
             loss.backward()
+            if grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(clip_params, grad_clip)
             optimizer.step()
             scheduler.step()
             epoch_loss += loss.item()
@@ -341,8 +403,11 @@ def main():
                    'eval_scene_perm': eval_scene_perm, 'head_arch': args.head_arch,
                    'pretrained': args.pretrained, 'split': dc['split'],
                    'test_scenes': args.test_scenes or dc.get('test_scenes'),
-                   'label_fraction': args.label_fraction, 'n_train': len(train_idx),
-                   'n_test': len(test_idx), 'metrics': metrics,
+                   'label_fraction': args.label_fraction, 'max_scenes': max_scenes,
+                   'seed': int(cfg['seed']), 'train_seed': train_seed,
+                   'n_train': len(train_idx), 'n_test': len(test_idx),
+                   'use_channel_stats': bool(dc.get('use_channel_stats', False)),
+                   'epochs': stage['epochs'], 'metrics': metrics,
                    'per_scene': per_scene}, f, indent=2)
     print(f'saved: {out_path}')
 

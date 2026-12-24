@@ -336,3 +336,17 @@ PROJECT_LOG §12.4（预注册）。
 **对齐复核结果（PROJECT_LOG §13.22，2026-12-24）**：raw aligned pc 0.680/0.640 vs aligned none 0.677/0.629 → **pc−none = +0.25pp / +1.18pp**；旧对比 +5.1/+6.3pp 确认为初始化/数据序混淆（旧 pc −2.7pp vs aligned，旧 none +2.1pp vs aligned）。点云条件化在 raw 域同样无实质增益。
 
 **多种子支持（D92b 续）**：`sionna_har_v2_downstream.py` 增 `--train-seed`（缺省 config seed；划分仍由 config seed 固定，仅训练初始化/shuffle/增强/dropout 变种子）；results.json 记 `seed`/`train_seed`。
+
+### 13n. 定位任务快速试验（D93，2026-12-24；导师建议）
+
+| 文件 | 内容 |
+|:--|:--|
+| `XRF55_HAR/pc_csi_downstream_fp.py`（扩） | `--max-scenes` / `data.max_scenes`（PCSceneCorpus 子集）；`--scene-mode` 对 `fp_scratch` 生效；`data.use_channel_stats` + `channel_stats_cache`（200 场景子样 per-channel 统计，注入 tokenizer buffer）；`grad_clip`；train_loader 独立 `torch.Generator`（seed+1234，保证 pc/none/onehot 同数据序） |
+| `XRF55_HAR/configs/pc_eval_fp_fast_loc.yaml`（新） | sionna 定位快速配置：max_scenes 1000（432k train/48k test）、当前配方（dropout 0.1 / lr 1e-3 / cosine+warmup2 / wd0.05 / grad_clip1 / 20ep）、channel_std 缓存 `data/sionna_loc_stats_2x256_s1000.npz` |
+| `data/sionna_loc_stats_2x256_s1000.npz`（新，派生） | 1000 场景子集 train 子样 per-channel mean/std（mean≈0，std≈1.36e-3） |
+
+三臂冒烟（pc/none/onehot，20 场景 1 epoch 2 batch）通过、产物已清；设计与判据见 PROJECT_LOG §13.23。下一步命令：`LOC_fast_{pc,none,onehot}`（`pc_csi_downstream_fp.py --method fp_scratch --config configs/pc_eval_fp_fast_loc.yaml --scene-mode ...`）。
+
+**D93 结果（PROJECT_LOG §13.23，2026-12-24）**：`LOC_fast_pc` **1.189m / 0.969m / %<1m 52.1%**（与旧全量 PC_ft_sionna 1.191 几乎一致）；`LOC_fast_onehot` 1.284m / 1.065m / 45.8%；`LOC_fast_none` 4.092m / 4.014m / 3.4%（train loss 停滞→全局均值；MLP 原始 CSI 亦 4.1m → 无场景身份时跨 1000 房间不可定位）。pc vs none −70.9% mean error；**pc vs onehot −0.094m (−7.3%)，667/1000 场景更好，scene-level 配对 t=11.6**；eval scene-perm 使 pc 1.189→5.04m（真实消费场景 token）。单 seed/子集待多种子复核；e80 raw 0.6806/0.6431（vs aligned 50ep 0.6798/0.6403，无增益）。
+
+**多种子支持**：`pc_csi_downstream_fp.py` 增 `--train-seed`（缺省 config seed；划分仍固定 config seed）；results.json 记 `seed`/`train_seed`/`max_scenes`。

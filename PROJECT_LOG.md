@@ -2148,3 +2148,32 @@ CUDA_VISIBLE_DEVICES=1 $C --task har    --method har_scratch --scene-mode none -
 - **修正结论**：先前的 raw 域 +5.1pp/+6.3pp 条件化正信号**基本是初始化/数据序混淆造成的**（旧 pc 偏高 2.7pp、旧 none 偏低 2.1pp）；seed 对齐后 pc−none = +0.25pp overall / +1.18pp macro（未过 +3pp 判据，macro 亦不显著）→ **点云条件化在 raw 域同样无实质增益**，与 Δ 域三轴（scratch/ft/probe）结论一致。per-class 差异正负互见（fall +11.9、bend +3.8、wave +2.2、stand_idle +1.9；jog −4.3、type_keyboard −3.8、walk −0.4、walk_slow −0.3），无系统性方向 → 与"零效应"自洽。
 - **方法学教训**：单 seed 初始化/数据序漂移可造成 ±2–3pp 级差异，足以把零效应显示成 +5pp；单 seed 下 <3pp 的 pc−none 差异不可当证据。对齐修复（D92b）后仍建议多 seed（独立 train_seed，split 不变）再确认小效应。
 - 对齐后 raw pc 50ep 为 0.680/0.640（旧 0.707 是未对齐 init 的较优种子实例）；`raw_rx7_recipe_aug_e80` 正在跑（已见 57/80 epoch，train acc 0.673、loss 1.153；cosine 80ep 中段 lr 仍高，末尾退火后再看）。
+
+### 13.23 定位任务快速试验（D93，2026-12-24；导师建议：去那些论文的任务上看点云有无增益）
+
+**决策背景**：导师建议把当前模型放到"环境信息论文擅长的任务"（如定位：WiFo-M² 无线定位、JEPA-MSAC 定位、WWM 定位等）上试，看引入点云能否带来增益（而非只在 HAR/感知任务上反复）。本机无 WiFo-M² / DeepSense / WWM 外部数据集，采用同任务族的现有 **sionna 2500 场景射线追踪定位**（CSI + 3D 点云 env_pc → UE 轨迹 XY 回归；与 WWM/ChannelFM-GT 的点云+信道设定同构，Phase PC 已建管线）。旧 Phase PC 结果（全量 2500 场景、旧 mirror 配方）：probe pc 3.86 vs none 4.09 vs onehot 4.02；ft pc 1.19 vs onehot 1.14 vs scratch 1.79（**缺 ft none**；且为 RNG 对齐修复之前）。
+
+**快速试验设计（D93）**：
+- 子集 `max_scenes=1000`（前 1000 个 scene；train 432k / test 48k 快照，interp 逐场景 90/10；旧全量 1.08M/120k 的 40%，时间 ~40%）；
+- 当前配方：PCSIJEPA dim256 depth8 dropout 0.1；`fp_scratch` 从随机初始化训练；AdamW lr 1e-3 / wd 0.05 / cosine + warmup 2 / grad_clip 1.0 / SmoothL1 β=1m / 20 epochs；input channel_std 统计缓存 `data/sionna_loc_stats_2x256_s1000.npz`（mean≈0，std≈1.36e-3，train 200 场景子样；三臂共用）；
+- 公平性：沿用 D92b 的 PCSIJEPA RNG 隔离 + `pc_csi_downstream_fp.py` train_loader 独立 `torch.Generator`（seed+1234）→ pc/none/onehot 共享 blocks/head 同初始化、同数据序；
+- 三臂（同 config，仅 `--scene-mode` 不同）：`pc`（64 点云 patch tokens）/ `none`（无场景）/ `onehot`（场景 id 嵌入 + 位置编码，反查表对照）。
+- 判据（预注册）：mean 误差 pc < none 且 pc < onehot（至少相对 none 降 ≥10%）→ 点云在定位任务上有增益；pc ≈ none 或 onehot ≤ pc → 定位上仍无增益（随后可补 shuffled 错配探针）。另可补旧矩阵缺失 `PC_ft_none_sionna`（现有 `PC_none_sionna` ckpt + mirror 配方，~1–1.5h）。
+
+**实现**：`pc_csi_downstream_fp.py` 增 `--max-scenes` / config 同名键（传 PCSceneCorpus.max_scenes）；`--scene-mode` 对 fp_scratch 亦生效；可选 `data.use_channel_stats` 缓存计算与注入；`grad_clip` 配置；train_loader 独立 generator。新配置 `configs/pc_eval_fp_fast_loc.yaml`。三条 2-batch 冒烟（pc/none/onehot）通过、产物已清；`sionna_loc_stats_2x256_s1000.npz` 已生成。**命令与预计时间**：`LOC_fast_{pc,none,onehot}` 三条（`fp_scratch --config configs/pc_eval_fp_fast_loc.yaml --scene-mode ...`；pc/onehot ~1–2h、none 更快；三卡并行或顺序约 2–4h）。
+
+**D93 结果（2026-12-24，人工执行三臂；终版）**：
+
+| run | mean error (m) | median (m) | p75 (m) | p90 (m) | %<1m | 耗时 |
+|:--|:--|:--|:--|:--|:--|:--|
+| `LOC_fast_pc` | **1.189** | **0.969** | 1.485 | 2.309 | **52.1%** | 134 min |
+| `LOC_fast_onehot` | 1.284 | 1.065 | 1.599 | 2.550 | 45.8% | ~140 min |
+| `LOC_fast_none` | 4.092 | 4.014 | 5.237 | 6.602 | 3.4% | 54 min |
+
+**判定（D93）**：
+- **相对无环境条件化，点云/场景条件化带来巨大增益**：pc vs none：mean 1.189 vs 4.092（**−70.9%**）、median 0.969 vs 4.014（−75.9%）、%<1m 52.1% vs 3.4%（+48.7pp）。`LOC_fast_pc` 与旧全量 pretrain+ft 的 `PC_ft_sionna`（1.191m/0.975m/51.6%）几乎逐位一致——1000 场景子集 + 从零 + 现行配方 20ep 复现同一水平。
+- **pc 优于 onehot（点云几何内容有正向增量）**：mean 1.189 vs 1.284（**−0.094m = −7.3%**）、median −9.0%、%<1m +6.2pp；逐场景配对：pc 更优 667/1000 场景，配对均差 0.094±0.008m（scene-level SE，t=11.6，bootstrap 95% CI [0.078, 0.110]）。注意 onehot 仍含 point-cloud patch 中心的 POS 编码（pos_mlp(center_norm)），所以这 0.094m 是"点云 patch 内容几何"超出"场景 id + 粗位置"的净增量。
+- **反捷径（eval 期 scene token 批内错配，复用 LOC_fast_pc ckpt）**：base 1.189m → perm 5.047m / 5.034m（median 4.83，%<1m 7%）——比 none 4.09 还差 → 模型强烈依赖正确的场景几何/身份映射（错配把房间坐标对错位），tokens 被真实消费。
+- **none 不是优化 bug，是任务结构**：none train loss epoch1 2.148→epoch20 2.058 停滞（预测近似全局均值，pred std 0.48/0.25 vs 标签 std 2.99/3.94）；诊断（200 场景 3ep 仍 4.11m；MLP 回归原始 CSI 512 维 20ep 亦 train 3.85m/test 4.12m）→ 单快照 CSI（7.68MHz/SNR20）在 1000 房间上无场景信息时无法定位绝对 XY；场景条件是定位可学的前提。
+- **判读与缺口**：在定位任务上"引入环境信息"是有增益的（相对 none 巨大；相对 id+粗位置 pc 仍有 ~7% 误差降幅）——与 HAR 上的零增益形成对照，符合导师"到环境信息论文的任务上试"的动机。**缺口**：单 seed；1000 场景子集；interp 划分（训练/测试同场景轨迹连续块）；旧全量 mirror 配方曾得 onehot 1.136 < pc 1.191（与本次 pc<onehot 相反），说明 ~0.1m 级别的 pc−onehot 差异需要多种子/全量复核；pc 的增益幅度也可能部分来自场景几何/布局对每房间轨迹坐标映射的提示（但 perm 探针表明它确实读场景 token）。若时间允许：补多种子（如 `--train-seed`）或全量 2500 + 当前配方复核 pc vs onehot；及 loso 留出场景（onehot 结构性失效、pc 可用几何）作进一步区分。
+- **补充旁证（同日）**：`V3HAR_raw_rx7_recipe_aug_e80` 0.6806 / 0.6431 vs aligned 50ep 0.6798 / 0.6403 → +0.1 / +0.3pp；raw 主口径 50→80ep 无实质提升（收敛/平台）。

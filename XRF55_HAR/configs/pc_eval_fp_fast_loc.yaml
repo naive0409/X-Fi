@@ -1,0 +1,41 @@
+seed: 3407
+data:
+  sionna_root: ../sionna_dataset/dataset
+  env_cache: ../data/rooms10_cache
+  rooms10_root: null
+  snr_tier: 20
+  split: interp
+  test_scenes: null
+  max_scenes: 1000          # 快速子集：前 1000 个 scene（480×1000 → train 432k / test 48k）
+  train_batch_size: 512
+  test_batch_size: 512
+  num_workers: 4
+  cache_max_gb: 6
+  use_channel_stats: true   # train 子样 per-channel 标准化（三臂共用同一统计）
+  channel_stats_cache: ../data/sionna_loc_stats_2x256_s1000.npz
+model:
+  dim: 256
+  depth: 8
+  num_heads: 4
+  ffn_dim: 1024
+  dropout: 0.1              # 现行配方（HAR α-3 同款正则）
+  scene_mode: pc            # 被 --scene-mode {pc,none,onehot,shuffled} 覆盖
+  n_patches: 64
+  geo_dropout: 0.0
+linear_probe:
+  lr: 0.001
+  weight_decay: 0.01
+  epochs: 20
+  warmup_epochs: 0
+  schedule: none
+finetune:                   # 现行配方: lr 1e-3 + cosine + warmup 2 + wd 0.05 + clip 1.0
+  head_lr: 0.001
+  backbone_lr: 0.001
+  weight_decay: 0.05
+  epochs: 20
+  warmup_epochs: 2
+  schedule: cosine
+  grad_clip: 1.0
+log:
+  save_dir: ./pc_eval_results
+_variant: "Fast localization probe (D93): sionna 2500-scene subset (1000 scenes) UE XY regression, PCSIJEPA scratch, current recipe; scene_mode {pc,none,onehot}."
