@@ -80,7 +80,8 @@ class SionnaHarV2Corpus:
                  delta_baseline=False, room_holdout=0, input_mode='raw',
                  awgn_snr_db=None, pplid_base=False, baseline_source='rt',
                  env_source='xyz', link_geom=False, input_repr='amp',
-                 ant_mode='all', sc_mode='full', cache_dir=None, mat_dir=None):
+                 ant_mode='all', sc_mode='full', cache_dir=None, mat_dir=None,
+                 n_rx_used=2):
         assert task in TASKS, task
         assert input_mode in ('raw', 'dev', 'detrend'), input_mode
         assert baseline_source in ('rt', 'fm'), baseline_source
@@ -94,7 +95,9 @@ class SionnaHarV2Corpus:
         self.env_source = env_source                 # 'xyz'=3D 条件化（旧）| 'mat8'=8D 材质辐射点云（D86 追加组）
         self.link_geom = bool(link_geom)             # D：[tx,rx0,rx1] 9 维拼分类头
         self.ant_mode, self.sc_mode = ant_mode, sc_mode   # v3 4D：天线/子载波选择臂
-        self.cache_dir = cache_dir                   # v3 rx01 未压缩 .npy 缓存（mmap 读）
+        self.n_rx_used = int(n_rx_used)              # α-1：使用前 n_rx 个 RX（缺省 2=v1 口径；可 4/7）
+        assert 1 <= self.n_rx_used <= 7, n_rx_used
+        self.cache_dir = cache_dir                   # v3 未压缩 .npy 缓存（rx01/rx07；mmap 读）
         self.mat_dir = mat_dir
         self.fm_pred_dir = os.path.join(REPO, '..', 'data', 'fm_baseline_pred')
         self.room_holdout = int(room_holdout)        # >0 = 留房划分（未见房间泛化口径）
@@ -104,6 +107,7 @@ class SionnaHarV2Corpus:
         # 归一化统计与新数据失配（下游降幅被污染）
         self.chver = 1
         self.n_sub, self.n_ant = 128, 1
+        self.n_rx_total = 7
         try:
             probe_meta = os.path.join(self.seq_dir, 'prod_00000', 'meta.json')
             if os.path.exists(probe_meta):
@@ -113,8 +117,11 @@ class SionnaHarV2Corpus:
                 _rf = _m0.get('rf', {})             # v3：n_subcarriers=256 / ula=4
                 self.n_sub = int(_rf.get('n_subcarriers', 128))
                 self.n_ant = int(_rf.get('ula', 1))
+                self.n_rx_total = len(_m0.get('rx_xyz', [])) or 7
         except Exception:
             pass
+        assert self.n_rx_used <= self.n_rx_total, \
+            f'n_rx_used={self.n_rx_used} > 数据 RX 数 {self.n_rx_total}'
         assert sc_mode != 'mid128' or self.n_sub == 256, \
             f'sc_mode=mid128 仅适用于 256 子载波数据（n_sub={self.n_sub}）'
         # 选择臂派生（v3 4D 才实际生效；v2 3D 数据下为恒等：1 天线 × 128 SC）
@@ -242,8 +249,8 @@ class SionnaHarV2Corpus:
         return tr, te
 
     def feat_channels(self):
-        "特征通道数：2 RX × n_ant_sel × n_sc_sel（amp）；reim ×2。v2：256 / 512。"
-        c = N_RX_USED * self.n_ant_sel * self.n_sc_sel
+        "特征通道数：n_rx_used × n_ant_sel × n_sc_sel（amp）；reim ×2。默认(2RX)：256 / 512。"
+        c = self.n_rx_used * self.n_ant_sel * self.n_sc_sel
         return c * 2 if self.input_repr == 'reim' else c
 
     def scene_env_points(self, scene_idx):
@@ -294,12 +301,107 @@ class SionnaHarV2Corpus:
             return np.asarray(f['csi'])
 
 
+def _rng_randint(rng, lo, hi):
+    "兼容 Generator(integers) / RandomState(randint)。"
+    if hasattr(rng, 'integers'):
+        return int(rng.integers(lo, hi))
+    return int(rng.randint(lo, hi))
+
+
+def _rng_normal32(rng, shape):
+    "float32 标准正态：Generator 原生 dtype（~2× RandomState float64 快）。"
+    if hasattr(rng, 'standard_normal'):
+        try:
+            return rng.standard_normal(shape, dtype=np.float32)
+        except TypeError:
+            pass
+    return rng.normal(size=shape).astype(np.float32)
+
+
+def augment_window(csi, rng, acfg):
+    """训练增强（作用于复数 csi 窗 (T, n_rx[, n_ant], K)；α-3；不改标签语义）。
+
+    acfg（dict，缺省/0=关）：
+      time_roll: int       沿时间轴随机圆移 ±frames
+      sub_shift: float     沿子载波随机平移 ±bin（线性插值）
+      gain_db: float       per-(rx,ant) 链随机增益 ±dB
+      awgn_snr: [lo, hi]   随机 SNR 注入复高斯噪声（相对窗均值功率）
+      freq_mask: int       最多 M 个频块置零；freq_mask_width: int（SC 宽）
+      time_mask: int       最多 M 个时间块置零；time_mask_width: int（帧宽）
+    返回新数组（不改入参；mmap 只读切片安全）。
+    性能：全部运算保持 complex64（float64 权重/噪声会把整个 17MB 窗提升为
+    complex128，7-RX 下每样本 ~450ms → 优化后 ~150ms）。"""
+    if not acfg:
+        return csi
+    c = np.array(csi, copy=True)
+    T = c.shape[0]
+    if acfg.get('time_roll', 0):
+        r = int(acfg['time_roll'])
+        sh = _rng_randint(rng, -r, r + 1)
+        if sh:
+            c = np.roll(c, sh, axis=0)
+    if acfg.get('sub_shift', 0.0):
+        d = float(acfg['sub_shift'])
+        delta = float(rng.uniform(-d, d))
+        if abs(delta) > 1e-6:
+            # 线性插值平移 ±<1 bin：等价于沿 SC 轴按 |delta| 与相邻 bin 混合 +
+            # 边界钳制（原 take_along_axis 实现含 float64 提升，较慢）
+            a = np.float32(abs(delta))
+            if delta > 0:
+                out = c * np.float32(1.0 - a)
+                out[..., 1:] += c[..., :-1] * a
+                out[..., 0] = c[..., 0]
+            else:
+                out = c * np.float32(1.0 - a)
+                out[..., :-1] += c[..., 1:] * a
+                out[..., -1] = c[..., -1]
+            c = out
+    gdb = float(acfg.get('gain_db', 0.0))
+    if gdb > 0:
+        if c.ndim == 4:
+            g = rng.uniform(-gdb, gdb, size=(1, c.shape[1], c.shape[2], 1))
+        elif c.ndim == 3:
+            g = rng.uniform(-gdb, gdb, size=(1, c.shape[1], 1))
+        else:
+            g = rng.uniform(-gdb, gdb, size=(1, 1))
+        g32 = (10.0 ** (np.asarray(g, dtype=np.float64) / 20.0)).astype(
+            np.float32)
+        c = c * g32
+    snr = acfg.get('awgn_snr')
+    if snr:
+        lo, hi = float(snr[0]), float(snr[1])
+        s = float(rng.uniform(lo, hi))
+        p = float(np.mean(c.real ** 2 + c.imag ** 2))
+        std = np.float32(np.sqrt(p / 10 ** (s / 10.0) / 2.0))
+        nr = _rng_normal32(rng, c.shape)
+        ni = _rng_normal32(rng, c.shape)
+        c = c + std * (nr + 1j * ni)
+    K = c.shape[-1]
+    fm = int(acfg.get('freq_mask', 0) or 0)
+    if fm > 0:
+        w = int(acfg.get('freq_mask_width', 16))
+        for _ in range(_rng_randint(rng, 0, fm + 1)):
+            st = _rng_randint(rng, 0, max(1, K - w + 1))
+            c[..., st:st + w] = 0
+    tm = int(acfg.get('time_mask', 0) or 0)
+    if tm > 0:
+        w = int(acfg.get('time_mask_width', 15))
+        for _ in range(_rng_randint(rng, 0, tm + 1)):
+            st = _rng_randint(rng, 0, max(1, T - w + 1))
+            c[st:st + w] = 0
+    return c
+
+
 def select_and_feat(corpus, csi):
     """窗口 CSI（已变换）→ 特征 (C, 300) f32（v2 3D 与 v3 4D 同一入口）。
 
-    取 rx0+rx1 → （4D 时按 corpus.ant_idx / corpus.sc_slice 选天线/子载波）→
-    amp（|·|；通道序 rx→ant→sc）/ reim（per-(rx,ant) [re(SC), im(SC)]）。"""
-    c = csi[:, :N_RX_USED]
+    取前 n_rx_used 个 RX（默认 2=v1 口径；α-1 可 4/7）→ （4D 时按
+    corpus.ant_idx / corpus.sc_slice 选天线/子载波）→ amp（|·|；通道序
+    rx→ant→sc）/ reim（per-(rx,ant) [re(SC), im(SC)]）。"""
+    c = csi[:, :corpus.n_rx_used]
+    assert c.shape[1] == corpus.n_rx_used, (
+        f'数据/缓存仅 {c.shape[1]} RX < n_rx_used={corpus.n_rx_used}'
+        f'（n_rx>2 需要 rx07_cache）')
     if c.ndim == 4:
         c = c[:, :, corpus.ant_idx, :]
         c = c[..., corpus.sc_slice]
@@ -341,12 +443,14 @@ def load_window_csi(corpus, sample):
 class V2WindowDataset(torch.utils.data.Dataset):
     "样本 = dict(csi (C,300) f32 特征, label, scenario, scene_key, prod, t0)。"
 
-    def __init__(self, corpus: SionnaHarV2Corpus, indices, cache_prods=64):
+    def __init__(self, corpus: SionnaHarV2Corpus, indices, cache_prods=64,
+                 augment=None):
         self.corpus = corpus
         self.indices = np.asarray(indices, dtype=np.int64)
         self._cache = OrderedDict()                       # 生产级 LRU
         self._base_cache = {}                             # 基线，每 (room,layout) 全缓存
         self._cap = cache_prods
+        self.augment = augment                            # α-3：训练增强 dict（None=关）
 
     def _prod_csi(self, prod):
         if prod in self._cache:
@@ -379,6 +483,9 @@ class V2WindowDataset(torch.utils.data.Dataset):
                 sys.path.insert(0, ROOT)
             from sionna_gen.har_receiver import apply_receiver_layer, window_rng
             csi = apply_receiver_layer(csi, window_rng(s['prod'], s['t0']))
+        nrx = getattr(self.corpus, 'n_rx_used', None)
+        if nrx is not None and csi.shape[1] > nrx:
+            csi = csi[:, :nrx]        # 只保留所选 RX（Δ/增强/select 同口径；省 CPU）
         if self.corpus.delta_baseline:                    # Δcsi：减同 (room,layout) 空室基线
             bkey = (s['room'], s['layout'])
             if bkey not in self._base_cache:
@@ -393,6 +500,9 @@ class V2WindowDataset(torch.utils.data.Dataset):
             from sionna_gen.har_receiver import add_awgn, window_rng
             rng = window_rng(s['prod'], s['t0'], seed=777)   # 噪声种子独立于观测层
             csi = add_awgn(csi, self.corpus.awgn_snr_db, rng)
+        if self.augment:                                  # α-3 训练增强（仅 train loader）
+            _seed = int(torch.randint(0, 2 ** 31 - 1, (1,)).item())
+            csi = augment_window(csi, np.random.default_rng(_seed), self.augment)
         return {'csi': select_and_feat(self.corpus, csi),
                 'label': s['label'],
                 'scenario': self.corpus.scene_id[s['key']],

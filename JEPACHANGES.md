@@ -264,3 +264,75 @@ PROJECT_LOG §12.4（预注册）。
 | `PROJECT_LOG.md` §13.19–13.20 | v3 适配实测 + HAR-only 条件化矩阵（scratch/ft/probe 三轴）判读 |
 
 **结果（PROJECT_LOG §13.19–13.20）**：v3 点云条件化 HAR 三轴全部零到负——scratch pc−none +0.3pp/−1.0pp（mat8 −1.5pp、shuf −1.7pp）；ft（PC_v3har）pc−none 0.0pp/−2.8pp（shuf +0.9pp > pc）；probe（PC_pc_sionna）pc−none −2.1pp/−2.0pp。预训红利 ft_none − scratch_none = +1.5pp/+2.4pp（弱正）。PC_v3har 60ep：val ev 0.9975（健康），transfer 339/0。旁证：v3 绝对水平高于 chver4 锚点（har 0.508 vs 0.447；pplcnt macro 0.497 vs 0.388；2p 召回 0.40 vs 0.19）。
+
+### 13i. HAR α-1+2+3：全 RX 读侧 / 读出头池化 / 训练配方+增强（D91，2026-12-21）
+
+**背景**：v3 HAR 停在 ~0.50（train acc 0.89–0.96 vs test 0.508–0.523 严重过拟合）；三处限制候选——① 只用 2/7 RX；② 读出头仅 mean-pool（无 [CLS]/attention）；③ 无 dropout/增强、const lr 20ep、无正则。
+
+| 文件 | 内容 |
+|:--|:--|
+| `XRF55_HAR/build_v3_cache.py`（扩） | `--rx {2,7}` → rx01_cache / rx07_cache；rx07 = 3756 生产 `(T,7,4,256)` c64 未压缩 .npy（120.6GB，/mnt，抽样与源逐位一致，`_cache_meta.json`） |
+| `XRF55_HAR/csi_jepa/sionna_har_v2_data.py`（扩） | corpus `n_rx_used`（1–7，缺省 2；按 meta rx_xyz 数断言）；`feat_channels()` 用 n_rx_used；`select_and_feat` 取前 n_rx_used RX；`augment_window(csi,rng,acfg)`（time_roll / sub_shift 线性插值 / gain_db per-(rx,ant) / awgn_snr 复高斯 / freq_mask / time_mask，作用于复数 CSI 原始窗）；`V2WindowDataset(..., augment=None)` 训练期逐样本 seeded 增强（评估不增强） |
+| `XRF55_HAR/csi_jepa/pointcloud.py`（扩） | `PCSIJEPA(..., use_cls=False)` 可学习 `cls_token`（trunc_normal 0.02），forward 置序列最前；旧 ckpt strict=False 兼容 |
+| `XRF55_HAR/sionna_har_v2_downstream.py`（扩） | `ClsHead(..., pool='mean')` 增 `attn`（可学习 query 注意力池）/`cls`（token0）；`--head-pool {mean,attn,cls}`、`--n-rx`；`grid_c` 覆盖（patch_c=channels//grid_c：rx4→16, rx7→28）；训练配方 `label_smoothing` / `grad_clip` / `lr_schedule=cosine`+`warmup_epochs`；train loader 接 `data.augment`；stats 缓存 `_rx{n}` 后缀（rx4/rx7 已建 `..._ant4_sc256_rx4_c5.npz` / `_rx7_c5.npz`）；results.json 增记 n_rx_used/head_pool/dropout/augment/lr_schedule 等 |
+| `XRF55_HAR/configs/sionna_har_v3_db_rx4.yaml`（新） | n_rx_used 4 + grid_c 16（channels 4096 → grid (16,10)=160 CSI tokens） |
+| `XRF55_HAR/configs/sionna_har_v3_db_rx7.yaml`（新） | n_rx_used 7 + grid_c 28（channels 7168 → grid (28,10)=280 CSI tokens） |
+| `XRF55_HAR/configs/sionna_har_v3_db_recipe.yaml`（新） | α-3a：lr 1e-3 / wd 0.05 / 50 ep / cosine+warmup 3 / grad_clip 1.0 / label_smoothing 0.1 |
+| `XRF55_HAR/configs/sionna_har_v3_db_recipe_aug.yaml`（新） | α-3b：recipe + dropout 0.1 + `data.augment`（time_roll 10 / sub_shift 0.5 / gain_db 1.0 / awgn 20–40dB / freq_mask 2×16 / time_mask 1×15） |
+
+冒烟（全过，产物已清）：rx4 几何 4096/160 tokens、rx7 几何 7168/280 tokens 各 2-epoch；attn/cls 头、recipe、recipe_aug 各 2-epoch。实验设计与预注册见 PROJECT_LOG §13.21。
+
+**结果（PROJECT_LOG §13.21，2026-12-22）**：**α-1 全 RX 决定性正轴**——rx4 0.640（+13.2pp）、rx7 0.711（+20.4pp）；α-3 recipe 0.569（+6.2pp）/ recipe_aug 0.594（+8.6pp）；α-2 attn 0.538（+3.0pp overall/+1.8pp macro）、cls 0.461（−4.7pp）；reim 在 v3 翻转负（0.436/0.470 vs amp 0.508），域内 pc−none +3.4pp 仅记待复核。
+
+### 13j. 增强加速 + α-combo 配置（D91b，2026-12-22）
+
+| 文件 | 内容 |
+|:--|:--|
+| `XRF55_HAR/csi_jepa/sionna_har_v2_data.py`（性能） | `augment_window` 全程保持 complex64：sub_shift 改 roll-blend 线性插值（等价原 take_along_axis，maxerr ~2.5e-7）、gain 权重 float32、awgn 用 float32 标准正态（`_rng_normal32` 兼容 Generator/RandomState），`_rng_randint` 兼容两 RNG；`V2WindowDataset.__getitem__` 先切到前 `n_rx_used` 个 RX 再 Δ/增强（与全宽后 select 逐位一致），增强 seed 改 `np.random.default_rng`。7-RX 增强 450→122ms/样本（2RX 32 / 4RX 60ms） |
+| `XRF55_HAR/configs/sionna_har_v3_db_rx7_recipe.yaml`（新） | rx7 + recipe（lr1e-3/wd0.05/50ep/cosine+warmup3/ls0.1/clip1.0） |
+| `XRF55_HAR/configs/sionna_har_v3_db_rx7_recipe_aug.yaml`（新） | rx7 + recipe_aug（+dropout 0.1 + augment，num_workers 12） |
+| `XRF55_HAR/configs/sionna_har_v3_db_rx4_recipe_aug.yaml`（新） | rx4 + recipe_aug（grid_c 16，num_workers 12） |
+| `XRF55_HAR/configs/sionna_har_v3_db_rx7_recipe_aug_attn.yaml`（新） | rx7 + recipe_aug + head_pool attn |
+
+四条 α-combo 配置 2-epoch×2-batch 冒烟全过（产物已清）；命令与预期见 PROJECT_LOG §13.21。
+
+**结果（PROJECT_LOG §13.21，2026-12-23）**：`V3HAR_scratch_db_rx7_recipe_aug` **0.800 / 0.778**（HAR 新高；none 锚点 0.508/0.491，+29.2pp）；rx7_recipe 0.741/0.717（train 0.999 过拟合）、rx4_recipe_aug 0.730/0.691、rx7_recipe_aug_attn 0.796/0.774（attn 不叠加）。
+
+### 13k. saved-ckpt 复评工具（TTA / 场景错配）+ 强骨干对照配置（D91c，2026-12-23）
+
+| 文件 | 内容 |
+|:--|:--|
+| `XRF55_HAR/eval_v3_ckpt.py`（新） | 不训练：从 `run_dir/config.yaml` 重建 corpus/PCSIJEPA/ClsHead，加载 last.pth 在测试集复评；支持 `--tta-rolls`（幅度特征时间轴 roll，softmax 多视角平均，与先 roll 复数窗等价）、`--n-perm-rep`（eval 批内场景错配探针）、`--json-out`。base 复现 0.7997 与 results.json 逐位一致 |
+| `XRF55_HAR/configs/sionna_har_v3_db_rx7_recipe_aug_none.yaml`（新） | 与 0.800 版完全同配方，仅 `scene_mode: none`（强骨干点云净效应对照） |
+| `XRF55_HAR/configs/sionna_har_v3_db_rx7_recipe_aug_e80.yaml`（新） | rx7 + recipe_aug，epochs 50→80（延长训练探容量） |
+
+**结果（PROJECT_LOG §13.21）**：TTA（0,±5,±10,±15,±20）0.836/0.813（+3.6pp）；scene-perm 0.771–0.787 vs 0.800（−2.0pp，部分读取场景内容）；两新配置 2-epoch 冒烟通过（产物已清）。
+
+### 13l. 主口径切换：raw 窗 CSI 配置（D92，2026-12-23）
+
+**人工指示**：不以 Δ（窗 CSI − 基线）永远作为网络输入，主口径改为直接使用窗 CSI（空室+人体合信号）。
+
+| 文件 | 内容 |
+|:--|:--|
+| `XRF55_HAR/configs/sionna_har_v3_raw_rx7_recipe_aug.yaml`（新） | raw 主旗舰：`delta_baseline: false`，rx7（grid 28×10=280 tokens），recipe_aug（lr1e-3/cosine/warmup3/ls0.1/clip/wd0.05/50ep + dropout0.1 + augment），scene pc |
+| `XRF55_HAR/configs/sionna_har_v3_raw_rx7_recipe.yaml`（新） | raw + recipe（无增强，隔离增强作用） |
+| `XRF55_HAR/configs/sionna_har_v3_raw_rx7_recipe_aug_none.yaml`（新） | raw + recipe_aug + scene_mode none（raw 域点云对照） |
+
+无需改数据读链（`delta_baseline=false` 分支已存在）；raw rx7 stats 缓存 `data/sionna_har_v2_stats_har_ant4_sc256_rx7_c5.npz` 随首次运行生成。设计与历史对照（chver4 raw 0.139 vs Δ 0.589）见 PROJECT_LOG §13.22。
+
+**结果（PROJECT_LOG §13.22，2026-12-23）**：raw 主口径 `raw_rx7_recipe_aug` 0.707/0.670（Δ 版 0.800/0.778，−9.3pp；原 chver4 raw 0.139）；`raw_rx7_recipe` 0.671/0.641（train 0.999）；`raw_rx7_recipe_aug_none` 0.656/0.607 → **raw 域 pc−none = +5.1/+6.3pp**（条件化首次正信号，单 seed 待复核反捷径/onehot）。raw pc ckpt 复评：TTA 0.732/0.696（+2.5pp）；scene-perm 0.703–0.706 vs 0.707（**−0.2pp，无下降**）→ 推理期不读场景 token 内容。
+
+### 13m. RNG 对齐修正：pc/none 架构对照真 seed 匹配（D92b，2026-12-23）
+
+**问题**：`PCSIJEPA.__init__` 场景支路（patch_net/onehot）参数初始化消耗全局 torch RNG，而 `torch.manual_seed` 仅在 main 开头一次 → 相同 seed 的 pc 与 none 运行共享 blocks/mask_token/head 初始化不同，且其后 DataLoader shuffle/增强 worker seed 也不同（实测 blocks.0.attn.in_proj_weight maxdiff 0.153）。`raw_rx7_recipe_aug` vs `_none` 的 +5.1pp 无法排除初始化/数据序差异。
+
+| 文件 | 修改 |
+|:--|:--|
+| `XRF55_HAR/csi_jepa/pointcloud.py` | `PCSIJEPA.__init__`：场景支路建参前后 `torch.get_rng_state()` / `torch.set_rng_state()`，隔离其 RNG 消耗；实测 pc/onehot/none 同 seed 下全部共享键与 head 权重 `torch.equal == True`，场景支路自身仍随机 |
+| `XRF55_HAR/sionna_har_v2_downstream.py` | `train_loader` 加独立 `torch.Generator`（`seed + 1234`）驱动 `shuffle=True` 与 worker base seed → 数据序/增强随机序只由 seed 决定，不随模型前向（dropout）RNG 消耗漂移 |
+
+待办：GPU 空闲后用修正代码重跑 seed 对齐的 raw pc/none（或 e80 延长版）对照；冒烟暂受他人 GPU 占用限制（单元测试已过）。
+
+**对齐复核结果（PROJECT_LOG §13.22，2026-12-24）**：raw aligned pc 0.680/0.640 vs aligned none 0.677/0.629 → **pc−none = +0.25pp / +1.18pp**；旧对比 +5.1/+6.3pp 确认为初始化/数据序混淆（旧 pc −2.7pp vs aligned，旧 none +2.1pp vs aligned）。点云条件化在 raw 域同样无实质增益。
+
+**多种子支持（D92b 续）**：`sionna_har_v2_downstream.py` 增 `--train-seed`（缺省 config seed；划分仍由 config seed 固定，仅训练初始化/shuffle/增强/dropout 变种子）；results.json 记 `seed`/`train_seed`。

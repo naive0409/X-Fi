@@ -180,11 +180,13 @@ class PCSIJEPA(nn.Module):
     def __init__(self, dim=256, depth=8, num_heads=4, ffn_dim=1024, dropout=0.0,
                  scene_mode='pc', n_scenarios=8, n_patches=64, csi_channels=2,
                  csi_time_steps=256, csi_patch_c=None, csi_patch_t=32,
-                 geo_dropout=0.0, pc_in_dim=3):
+                 geo_dropout=0.0, pc_in_dim=3, use_cls=False):
         """csi_patch_c/patch_t：CSI token 化 patch（缺省 = 全通道 × 32 → sionna
         grid (1,8)；room638 HAR：channels=90/time=1600/patch(30,100) → grid
         (3,16)=48 token，每 token = 一条 RX × 100 包（~0.22s））。pc_in_dim：
-        点云 patch 特征维度（3=xyz 原协议；8=ChannelFM-GT 式 xyz+材质+辐射强度）。"""
+        点云 patch 特征维度（3=xyz 原协议；8=ChannelFM-GT 式 xyz+材质+辐射强度）。
+        use_cls：在 token 序列最前追加一个可学习 [CLS] token（下游 α-2 读出实验；
+        预训默认关闭，旧 ckpt 无此参数 → strict=False 时随机初始化）。"""
         super().__init__()
         assert scene_mode in ('pc', 'onehot', 'none')
         self.scene_mode = scene_mode
@@ -192,6 +194,11 @@ class PCSIJEPA(nn.Module):
         self.tokenizer = CSITokenizer(csi_channels, csi_time_steps,
                                       patch_c=patch_c, patch_t=csi_patch_t, dim=dim,
                                       input_norm='channel_std')
+        # 场景支路参数初始化用独立 RNG 流：消耗后恢复到分支前状态，使
+        # scene_mode {pc,onehot,none} 在相同 seed 下共享模块（blocks/norm/
+        # mask_token/下游 head 与 DataLoader 随机序）初始化完全一致——
+        # 否则 pc 支路建参消耗全局 RNG，pc vs none 对比被初始化+数据序混淆。
+        _rng_state = torch.get_rng_state()
         if scene_mode == 'pc':
             self.patch_net = PointPatchTokenizer(dim, geo_dropout, in_dim=pc_in_dim)
             self.scene = None
@@ -201,6 +208,7 @@ class PCSIJEPA(nn.Module):
         else:
             self.patch_net = None
             self.scene = None
+        torch.set_rng_state(_rng_state)
         self.geo_dropout = float(geo_dropout)
         self.norm_in = nn.LayerNorm(dim)
         self.blocks = nn.ModuleList(
@@ -208,6 +216,10 @@ class PCSIJEPA(nn.Module):
         self.norm_out = nn.LayerNorm(dim)
         self.mask_token = nn.Parameter(torch.zeros(1, 1, dim))
         nn.init.trunc_normal_(self.mask_token, std=0.02)
+        self.use_cls = bool(use_cls)
+        if self.use_cls:                                  # α-2 读出实验：[CLS] token
+            self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
+            nn.init.trunc_normal_(self.cls_token, std=0.02)
         self.n_patches = n_patches
         self.n_scene_tokens = 0 if scene_mode == 'none' else n_patches
         self.csi_grid = (csi_channels // patch_c, csi_time_steps // csi_patch_t)
@@ -243,6 +255,8 @@ class PCSIJEPA(nn.Module):
         else:
             s = None
         x = torch.cat([s, c], dim=1) if s is not None else c
+        if self.use_cls:                                  # [CLS] 置于序列最前
+            x = torch.cat([self.cls_token.expand(x.size(0), -1, -1), x], dim=1)
         for blk in self.blocks:
             x = blk(x)
         return self.norm_out(x)

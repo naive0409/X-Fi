@@ -15,6 +15,7 @@ Run from XRF55_HAR/（先 python export_har_env_pc.py --v2 补齐 env_pc）。
 """
 import argparse
 import json
+import math
 import os
 from datetime import datetime
 
@@ -37,16 +38,28 @@ from csi_jepa.pointcloud import PCSIJEPA, PatchProvider
 
 
 class ClsHead(torch.nn.Module):
-    "镜像 classification_head 协议：mean-pool 全 token → LN → Linear(n_classes)。"
+    "分类头：pool(全 token) → LN → Linear(n_classes)。pool ∈ {mean,attn,cls}（α-2）。"
 
-    def __init__(self, dim=256, n_classes=10, link_dim=0):
+    def __init__(self, dim=256, n_classes=10, link_dim=0, pool='mean'):
         super().__init__()
+        assert pool in ('mean', 'attn', 'cls'), pool
+        self.pool = pool
         self.link_dim = int(link_dim)
         self.norm = torch.nn.LayerNorm(dim)
         self.fc = torch.nn.Linear(dim + self.link_dim, n_classes)
+        if pool == 'attn':          # 可学习 query 的注意力池化
+            self.q = torch.nn.Parameter(torch.zeros(dim))
+            torch.nn.init.trunc_normal_(self.q, std=0.02)
 
     def forward(self, tokens, link=None):
-        h = self.norm(torch.mean(tokens, dim=1))
+        if self.pool == 'cls':      # 取序列最前的 [CLS] token（PCSIJEPA use_cls）
+            h = tokens[:, 0]
+        elif self.pool == 'attn':
+            w = torch.softmax(tokens @ self.q / (tokens.size(-1) ** 0.5), dim=1)
+            h = (tokens * w.unsqueeze(-1)).sum(dim=1)
+        else:
+            h = torch.mean(tokens, dim=1)
+        h = self.norm(h)
         if self.link_dim:
             h = torch.cat([h, link], dim=1)
         return self.fc(h)
@@ -257,7 +270,19 @@ def main():
                         help='ordinal=累积 logit 序数回归（D85）；hier=层级计数头 '
                              '（D85c：1p-vs-≥2p 二分 + ≥2p 窗上的均衡三分类；'
                              '仅 pplcnt）')
+    parser.add_argument('--head-pool', type=str, default=None,
+                        choices=['mean', 'attn', 'cls'],
+                        help='α-2 读出头：mean=全 token 均值（旧缺省）/ attn=可学习 '
+                             'query 注意力池 / cls=[CLS] token 读出（缺省取 config '
+                             'model.head_pool）')
+    parser.add_argument('--n-rx', type=int, default=None,
+                        help='α-1：使用前 n_rx 个 RX（缺省取 config data.n_rx_used / 2；'
+                             '4/7 需 rx07_cache）')
     parser.add_argument('--epochs', type=int, default=None)
+    parser.add_argument('--train-seed', type=int, default=None,
+                        help='训练随机种子（初始化/shuffle/增强/dropout）；缺省='
+                             'config seed。划分始终由 config seed 决定 → 可固定'
+                             '划分做多种子复现（D92b）')
     parser.add_argument('--limit-train-batches', type=int, default=0)
     parser.add_argument('--run-name', type=str, default=None)
     parser.add_argument('--save-json', type=str, default=None)
@@ -272,7 +297,9 @@ def main():
     device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
     print(f'Available downstream resources: {device}; task = {args.task}; '
           f'method = {args.method}')
-    torch.manual_seed(cfg['seed'])
+    train_seed = int(args.train_seed if args.train_seed is not None
+                     else cfg.get('train_seed', cfg['seed']))
+    torch.manual_seed(train_seed)
 
     run_name = (args.run_name or datetime.now().strftime('%Y%m%d_%H%M%S')
                 ).replace(os.sep, '_')
@@ -288,6 +315,7 @@ def main():
     delta_bl = bool(args.delta_baseline or dc.get('delta_baseline', False))
     input_mode = args.input_mode or dc.get('input_mode', 'raw')
     snr_db = args.snr_db if args.snr_db is not None else dc.get('snr_db')
+    n_rx = int(args.n_rx) if args.n_rx is not None else int(dc.get('n_rx_used', 2))
     corpus = SionnaHarV2Corpus(task=args.task, seq_dir=dc.get('seq_dir'),
                                win_dir=dc.get('win_dir'), env_dir=dc.get('env_dir'),
                                train_frac=dc.get('train_frac', 0.85),
@@ -304,16 +332,20 @@ def main():
                                ant_mode=(args.ant_mode or dc.get('ant_mode', 'all')),
                                sc_mode=(args.sc_mode or dc.get('sc_mode', 'full')),
                                cache_dir=dc.get('cache_dir'),
-                               mat_dir=dc.get('mat_dir'))
+                               mat_dir=dc.get('mat_dir'),
+                               n_rx_used=n_rx)
     input_repr = corpus.input_repr
     if input_repr == 'reim':
         print('input_repr=reim: 复数线性表示（rx-major [re|im]——相位信息完整携带；D87）')
     if corpus.n_ant > 1 or corpus.n_sub > 128:
-        print(f'v3 4D 口径: n_sub={corpus.n_sub}, n_ant={corpus.n_ant} | '
+        print(f'v3 4D 口径: n_sub={corpus.n_sub}, n_ant={corpus.n_ant}, '
+              f'n_rx_used={corpus.n_rx_used}/{corpus.n_rx_total} | '
               f'ant_mode={corpus.ant_mode} (n_ant_sel={corpus.n_ant_sel}), '
               f'sc_mode={corpus.sc_mode} (n_sc_sel={corpus.n_sc_sel}) | '
               f'feat_channels={corpus.feat_channels()} | '
               f'cache_dir={corpus.cache_dir}')
+    if dc.get('augment'):
+        print(f"augment: {dc.get('augment')}")
     if delta_bl:
         print('delta_baseline: 特征 = |窗 CSI − 空室基线|（已知空室先验，协议声明）')
     if input_mode == 'dev':
@@ -327,10 +359,17 @@ def main():
     tr, te = corpus.splits()
     print(f'train {len(tr)} / test {len(te)} | classes {corpus.n_classes}')
     n_workers = int(dc.get('num_workers', 4))
-    train_loader = DataLoader(V2WindowDataset(corpus, tr),
+    # 独立 shuffle/worker 生成器：数据序与增强随机种子只由 seed 决定，不随
+    # 模型前向（dropout 等）消耗全局 RNG 而漂移——保证 pc vs none 等架构对照
+    # 的数据序/增强序严格一致（D92b 可复现性修正）。
+    train_gen = torch.Generator()
+    train_gen.manual_seed(train_seed + 1234)
+    train_loader = DataLoader(V2WindowDataset(corpus, tr,
+                                              augment=dc.get('augment')),
                               batch_size=dc['batch_size'], shuffle=True,
                               num_workers=n_workers,
-                              collate_fn=sionna_har_v2_collate)
+                              collate_fn=sionna_har_v2_collate,
+                              generator=train_gen)
     test_loader = DataLoader(V2WindowDataset(corpus, te),
                              batch_size=dc['batch_size'], shuffle=False,
                              num_workers=n_workers,
@@ -356,6 +395,9 @@ def main():
         print(f'scene_mode overridden to {scene_mode}')
     eval_scene_perm = (scene_mode == 'shuffled')   # shuffled = pc 本体 + eval 错配
     build_mode = 'pc' if scene_mode == 'shuffled' else scene_mode
+    head_pool = (args.head_pool or mcg.get('head_pool', 'mean'))
+    if head_pool != 'mean':
+        print(f'head_pool={head_pool}（α-2 读出头变体）')
     ckpt = None
     if args.method in ('har_probe', 'har_finetune'):
         assert args.pretrained, f'--pretrained required for {args.method}'
@@ -369,10 +411,14 @@ def main():
     _PROVIDER = PatchProvider(n_patches=int(mcg.get('n_patches', 64)),
                               patch_size=int(mcg.get('patch_size', 32)))
     hcg = dict(cfg['har_csi'])
-    # 通道数由 corpus 口径决定（v2 amp 256 / reim 512；v3 full amp = 2×4×256 = 2048）
-    # patch_c = channels // 8 → grid_c=8（与 chver4 锚点同 token 预算）；patch_t 取 config
+    # 通道数由 corpus 口径决定（v2 amp 256 / reim 512；v3 full amp = n_rx×4×256）
+    # patch_c：config 可给 har_csi.grid_c → patch_c = channels // grid_c（α-1：更多 RX
+    # 时保持 patch_c=256、grid_c 随链数增长）；缺省 grid_c=8 与 chver4 锚点同预算
     hcg['channels'] = int(corpus.feat_channels())
-    hcg['patch_c'] = hcg['channels'] // 8
+    if hcg.get('grid_c'):
+        hcg['patch_c'] = hcg['channels'] // int(hcg['grid_c'])
+    else:
+        hcg['patch_c'] = hcg['channels'] // 8
     print(f"har_csi 自动几何: channels={hcg['channels']}, patch_c={hcg['patch_c']} "
           f"→ grid ({hcg['channels'] // hcg['patch_c']},"
           f"{hcg['time_steps'] // hcg['patch_t']}) = "
@@ -389,7 +435,8 @@ def main():
                        csi_patch_c=int(hcg['patch_c']),
                        csi_patch_t=int(hcg['patch_t']),
                        geo_dropout=float(mcg.get('geo_dropout', 0.0)),
-                       pc_in_dim=(8 if args.env_source == 'mat8' else 3)).to(device)
+                       pc_in_dim=(8 if args.env_source == 'mat8' else 3),
+                       use_cls=(head_pool == 'cls')).to(device)
     n_transfer = n_skip = 0
     if ckpt is not None:
         own = encoder.state_dict()
@@ -419,6 +466,8 @@ def main():
                              f'{"_reim" if input_repr == "reim" else ""}'
                              + (f'_ant{corpus.n_ant_sel}_sc{corpus.n_sc_sel}'
                                 if (corpus.n_ant > 1 or corpus.n_sub > 128) else '')
+                             + (f'_rx{corpus.n_rx_used}'
+                                if corpus.n_rx_used != 2 else '')   # α-1：n_rx 区分
                              + f'_c{corpus.chver}.npz')
         mean, std = channel_stats(corpus, tr, device,
                                   n_sub=int(dc.get('stats_subsample', 2000)),
@@ -440,10 +489,11 @@ def main():
               '推理 P(multi)≥0.5 → argmax(B)+2p')
     else:
         head = ClsHead(int(mcg['dim']), corpus.n_classes,
-                       link_dim=(9 if args.link_geom else 0)).to(device)
+                       link_dim=(9 if args.link_geom else 0),
+                       pool=head_pool).to(device)
         if args.link_geom:
             print('link_geom: [tx,rx0,rx1] 9 维拼分类头（D 探针）')
-    torch.manual_seed(cfg['seed'] + 100)
+    torch.manual_seed(train_seed + 100)
     finetuning = args.method in ('har_finetune', 'har_scratch')
     stage = cfg['finetune'] if finetuning else cfg['probe']
     for p in encoder.parameters():
@@ -458,6 +508,31 @@ def main():
         optimizer = torch.optim.AdamW(head.parameters(), lr=stage['lr'],
                                       weight_decay=stage['weight_decay'])
     epochs = stage['epochs']
+    # ---- α-3 训练配方开关（可选；缺省=旧行为 const/no-clip/no-ls）
+    label_smoothing = float(stage.get('label_smoothing', 0.0))
+    grad_clip = float(stage.get('grad_clip', 0.0))
+    lr_schedule = stage.get('lr_schedule', 'const')
+    scheduler = None
+    if lr_schedule == 'cosine':
+        steps_per_epoch = int(args.limit_train_batches or len(train_loader))
+        total_steps = max(1, steps_per_epoch * epochs)
+        warmup_steps = int(stage.get('warmup_epochs', 0)) * steps_per_epoch
+
+        def _lr_lambda(step):
+            if step < warmup_steps:
+                return step / max(1, warmup_steps)
+            p = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+            return 0.5 * (1.0 + math.cos(math.pi * min(1.0, p)))
+
+        scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, _lr_lambda)
+        print(f'lr_schedule=cosine: total_steps={total_steps}, '
+              f'warmup_steps={warmup_steps}')
+    if label_smoothing > 0:
+        print(f'label_smoothing={label_smoothing}')
+    if grad_clip > 0:
+        print(f'grad_clip={grad_clip}')
+    clip_params = [p for p in list(encoder.parameters()) + list(head.parameters())
+                   if p.requires_grad]
 
     for epoch in range(epochs):
         encoder.train() if finetuning else encoder.eval()
@@ -485,11 +560,16 @@ def main():
                                                   labels_b[sel] - 1)
                 pred_b, _ = hier_decode(la, lb)
             else:
-                loss = F.cross_entropy(out, labels_b, weight=class_weights)
+                loss = F.cross_entropy(out, labels_b, weight=class_weights,
+                                       label_smoothing=label_smoothing)
                 pred_b = out.argmax(dim=1)
             optimizer.zero_grad()
             loss.backward()
+            if grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(clip_params, grad_clip)
             optimizer.step()
+            if scheduler is not None:
+                scheduler.step()
             ep_loss += loss.item()
             correct += (pred_b.cpu() == batch['label']).sum().item()
             total += len(batch['label'])
@@ -542,6 +622,7 @@ def main():
     out_path = args.save_json or os.path.join(run_dir, 'results.json')
     with open(out_path, 'w') as f:
         json.dump({'run_name': run_name, 'task': args.task, 'method': args.method,
+                   'seed': int(cfg['seed']), 'train_seed': train_seed,
                    'pretrained': args.pretrained, 'head_arch': 'pool',
                    'head': args.head,
                    'mae': mae,
@@ -554,6 +635,13 @@ def main():
                    'link_geom': bool(args.link_geom),
                    'input_repr': input_repr,
                    'ant_mode': corpus.ant_mode, 'sc_mode': corpus.sc_mode,
+                   'n_rx_used': corpus.n_rx_used,
+                   'head_pool': head_pool,
+                   'dropout': float(mcg.get('dropout', 0.0)),
+                   'augment': dc.get('augment') or None,
+                   'lr_schedule': lr_schedule,
+                   'label_smoothing': label_smoothing,
+                   'grad_clip': grad_clip,
                    'input_mode': input_mode, 'snr_db': snr_db,
                    'transfer': {'tensors': n_transfer, 'skipped': n_skip},
                    'n_train': len(tr), 'n_test': len(te),

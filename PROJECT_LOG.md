@@ -2022,3 +2022,129 @@ CUDA_VISIBLE_DEVICES=1 $C --task har    --method har_scratch --scene-mode none -
 - **反捷径**：scratch shuf −1.7pp、ft shuf +0.9pp（>pc）→ 均无点云内容读取迹象；
 - 结论：**"引入点云条件化给 HAR 带来增益"在 v3 上不成立**（三轴与 chver4 一致，负结论再次确认）。
 **HAR-only 待办**：可选 reim 2 条（`V3HAR_scratch_db_reim` / `_reim_pc`：chver4 reim 是 HAR 最大正结果 +10.6pp，v3 上尚未测）——是否跑由用户定；若 reim 在 v3 也有利，可再看 reim 域条件化。
+
+### 13.21 HAR α-1+2+3：读侧全 RX / 读出头池化 / 训练配方+增强（D91，2026-12-21/22；六条结果 + α-combo 交付）
+
+**动机**：v3 HAR 卡在 ~0.50 且严重过拟合（`V3HAR_scratch_none` train acc 0.89–0.96 vs test 0.508/0.491；ft 0.523/0.515）。点云条件化三轴已判负（§13.19–13.20），转查网络/训练侧被忽视的限制：
+- **α-1 读侧全 RX**：v3 每帧 7 RX，此前只读 rx0+rx1（丢 5/7）。扩 `n_rx_used`（4 / 7）→ channels 4096 / 7168；`grid_c` 16 / 28 保持 patch_c=256 → grid (16,10)=160 / (28,10)=280 CSI tokens（+64 pc = 224 / 344 tokens）。rx07 派生缓存 3756 生产 `(T,7,4,256)` c64 = 120.6GB `/mnt`（`sionna_har_dataset_v3/rx07_cache/`，`build_v3_cache.py --rx 7`，与源逐位一致校验）。
+- **α-2 读出头**：`ClsHead` 增 `attn`（可学习 query 注意力池）与 `cls`（序列首 learnable [CLS] token 读出，`PCSIJEPA.use_cls`）；对照旧 `mean`。
+- **α-3 训练配方 + 增强**：recipe = lr 1e-3（原 1e-4）/ wd 0.05（原 0.01）/ 50 ep（原 20）/ cosine + warmup 3 / grad_clip 1.0 / label_smoothing 0.1；recipe_aug = recipe + dropout 0.1 + `data.augment`（time_roll ±10 frames / sub_shift ±0.5 bin / gain_db ±1 dB per-(rx,ant) / awgn SNR 20–40 dB / freq_mask ≤2×16 SC / time_mask ≤1×15 frames，仅 train loader）。增强在复数 CSI 窗上施加后再 `select_and_feat`（Δ 特征口径下与基线一致）。
+
+**六条命令（XRF55_HAR/ 下；2 卡并行；均以 `V3HAR_scratch_none` 0.508/0.491 为锚点）**：
+1. `V3HAR_scratch_db_rx4`：`--task har --method har_scratch --config configs/sionna_har_v3_db_rx4.yaml --run-name V3HAR_scratch_db_rx4`（估 ~40–60 min）
+2. `V3HAR_scratch_db_rx7`：同上 `configs/sionna_har_v3_db_rx7.yaml`（估 ~1.5–2.5 h）
+3. `V3HAR_scratch_db_attn`：`configs/sionna_har_v3_db.yaml` + `--head-pool attn`（~25 min）
+4. `V3HAR_scratch_db_cls`：`configs/sionna_har_v3_db.yaml` + `--head-pool cls`（~25 min）
+5. `V3HAR_scratch_db_recipe`：`configs/sionna_har_v3_db_recipe.yaml`（~55–70 min）
+6. `V3HAR_scratch_db_recipe_aug`：`configs/sionna_har_v3_db_recipe_aug.yaml`（~70–90 min）
+
+注：configs 默认 `scene_mode: pc`（沿用 v3_db 模板；v3 三轴条件化≈0）；若要看纯无点云对照，追加 `--scene-mode none`（与锚点同 scene 口径）。
+
+**预注册判据**：单轴主判 = 相对 `V3HAR_scratch_none`（har overall 0.508 / macro 0.491）**≥ +3pp** 为有效；观察 train-test gap 是否收窄（过拟合假说检验）；各轴单种子（首轮筛选），有效后再多 seed 复验。
+
+**结果（2026-12-22，人工执行六条 + §13.20 待办两条 reim；锚点 `V3HAR_scratch_none` 0.508/0.491）**：
+
+| run | overall / macro | Δ vs none | train acc(末) | 耗时 |
+|:--|:--|:--|:--|:--|
+| `rx4`（α-1） | **0.640 / 0.625** | **+13.2 / +13.4pp** | 0.896 | 68.5 min |
+| `rx7`（α-1） | **0.711 / 0.697** | **+20.4 / +20.6pp** | 0.930 | 112 min |
+| `attn`（α-2） | 0.538 / 0.509 | +3.0 / +1.8pp | 0.847 | 26.3 min |
+| `cls`（α-2） | 0.461 / 0.445 | −4.7 / −4.6pp | 0.869 | 26.5 min |
+| `recipe`（α-3a） | 0.569 / 0.540 | +6.2 / +4.9pp | 0.728 | 64.5 min |
+| `recipe_aug`（α-3b） | 0.594 / 0.557 | +8.6 / +6.6pp | 0.601 | 251.6 min |
+| `reim`（none） | 0.436 / 0.411 | −7.2 / −8.0pp | 0.997 | 45.4 min |
+| `reim_pc` | 0.470 / 0.445 | −3.8 / −4.6pp | 0.972 | 49.2 min |
+
+**判定**：
+- **α-1 全 RX 是决定性正轴**（唯一大幅过 +3pp 线）：rx4 +13.2pp、rx7 +20.4pp，overall/macro 双线；per-class 全面上升（rx7：stand_idle 0.919、jog 0.868、type_keyboard 0.853、wave 0.797；仍弱：walk 0.446、fall 0.512、sit_down 0.603）。train acc 0.896/0.930 → 过拟合仍重，有正则空间。
+- **α-3 训练配方有效**：recipe +6.2pp / recipe_aug +8.6pp（0.594）；train acc 0.892→0.728/0.601（增强 batch 口径），过拟合大幅缓解。
+- **α-2 读出头**：attn +3.0pp overall / +1.8pp macro（overall 过线、macro 未过）+3pp；cls −4.7pp（负）。仅 attn 保留为候选。
+- **reim 在 v3 翻转**：chver4 +10.6pp（0.553）→ v3 上 0.436（none）/0.470（pc），均低于 amp 0.508；reim train acc 0.997（严重记忆）。v3 的 80MHz/patch_diffuse 升级后 amp 已足够、reim 无优势。
+- **reim 域内条件化正信号（仅记、待复核）**：reim_pc − reim_none = +3.4pp / +3.4pp（过 +3pp 线）——单 seed、无 shuffled 反捷径、且绝对水平低于 amp，不改变 amp 域条件化负结论。
+- 耗时：recipe_aug 251.6 min（增强 CPU 主导：原实现 complex64×float64 权重/噪声 → complex128 提升）；已优化 `augment_window` 全程 complex64 + `getitem` 先切所选 RX + Generator float32 噪声（2RX 32ms / 4RX 60ms / 7RX 122ms，~3.7× 加速；sub_shift maxerr ~2.5e-7、delta-slice 逐位一致）。
+
+**α-combo 批（下一批，2026-12-22 交付；组合已证正轴 rx7 × recipe/recipe_aug × attn）**：
+1. `V3HAR_scratch_db_rx7_recipe`：`configs/sionna_har_v3_db_rx7_recipe.yaml`（7RX + α-3a 50ep；~4.7h）
+2. `V3HAR_scratch_db_rx7_recipe_aug`：`configs/sionna_har_v3_db_rx7_recipe_aug.yaml`（7RX + α-3b；12 worker 增强与 GPU 重叠；~5h，flagship）
+3. `V3HAR_scratch_db_rx4_recipe_aug`：`configs/sionna_har_v3_db_rx4_recipe_aug.yaml`（4RX + α-3b；~3h）
+4. `V3HAR_scratch_db_rx7_recipe_aug_attn`：`configs/sionna_har_v3_db_rx7_recipe_aug_attn.yaml`（7RX + α-3b + attn；~5h）
+
+全部冒烟通过（2 ep × 2 batch，产物已清）。预期：rx7 + recipe/recipe_aug 有望 0.75–0.80；四轴进一步看 attn 是否叠加、以及 4RX 下增强是否缩小与 7RX 的差距。
+
+**α-combo 结果（2026-12-23，人工执行；锚点 none 0.508/0.491）**：
+
+| run | overall / macro | 对照 | train acc(末) | 耗时 |
+|:--|:--|:--|:--|:--|
+| `rx7_recipe` | 0.741 / 0.717 | vs rx7 +3.0/+2.0pp | 0.999（严重记忆） | 200 min |
+| `rx7_recipe_aug` | **0.800 / 0.778** | vs none **+29.2/+28.7pp**；vs rx7 +8.8/+8.1pp；vs rx7_recipe +5.9/+6.1pp | 0.826 | 590 min* |
+| `rx7_recipe_aug_attn` | 0.796 / 0.774 | vs rx7_recipe_aug −0.3/−0.5pp（attn 不叠加） | 0.813 | 423 min |
+| `rx4_recipe_aug` | 0.730 / 0.691 | vs rx4 +9.0/+6.6pp；vs rx7_recipe_aug −7.0/−8.7pp | 0.715 | 375 min* |
+
+\* 两条 aug 跑时段重叠（CPU 增强争用），单独跑的 attn 423 min；增强 CPU 开销仍 ~3.7h/50ep。
+
+**判定（2026-12-23）**：
+- **HAR 最好结果 0.800 / 0.778**（rx7 + recipe_aug + mean-pool + pc，单 seed）——较 v3 起点 0.508 提升 **+29.2pp**；较 chver4 锚点 0.447 提升 +35.3pp。
+- **rx7_recipe（无增强）train acc 0.999 / test 0.741**：高 lr + 长训练在 7RX 上完全记忆训练集 → 增强/正则对 7RX 是必需项（aug 再 +5.9pp，train acc 0.826）。
+- **attn 在强骨干上不叠加**（−0.3pp，噪声内）→ 读出头保持 mean-pool。
+- **rx4_recipe_aug 0.730 vs rx7_recipe_aug 0.800**：增强把 4RX 从 0.640 提到 0.730（+9.0pp），但 7RX 仍领先 7.0pp → RX 数是主因，正则不能替代。
+- 剩余弱类（rx7_recipe_aug）：walk 0.643、sit_down 0.643、fall 0.548、bend_pickup 0.659；小类 sit_down(126)/fall(84) 仍难。
+- **未决问题**：① 点云在强骨干（0.80）下是否仍无增益（需 `--scene-mode none` 对照 + 可选 shuffled 反捷径）；② 50ep cosine 末尾 train acc 仍 0.826/loss 降 → 延长训练或调容量/增强强度是否有空间；③ 单 seed 复现（±1pp 级）。
+
+**已保存 ckpt 复评（`eval_v3_ckpt.py`，2026-12-23；不动训练）**：
+- **TTA（时间轴 roll 集成，幅度特征上 torch.roll = 先 roll 复数窗再取幅度，等价）**：`V3HAR_scratch_db_rx7_recipe_aug` base 0.800/0.778 → rolls [0,±5,±10,±15,±20] 9 视角 softmax 平均 **0.836 / 0.813**（**+3.6pp / +3.6pp**）；3 视角 [0,±10] 0.834；单视角 0.790–0.805（无单视角优于 base 明显；增益来自多视角平滑）。per-class：walk_slow +6.1pp、wave +5.6pp、bend_pickup +5.6pp、sit_down +4.0pp、stand_idle −1.2pp。`rx7_recipe_aug_attn` TTA 0.830/0.804；`rx7_recipe` TTA 0.789/0.763。
+- **场景错配探针（eval 批内 perm，3 次）**：`rx7_recipe_aug` 0.771 / 0.781 / 0.787（macro 0.748/0.760/0.763）vs base 0.800/0.778 → 平均 **−2.0pp / −2.1pp**：强骨干下模型部分读取场景 token 内容（但幅度远小于早期反捷径坍塌；且 pc-vs-none 训练对照在 rx2 上 ≈0，强骨干 none 对照待跑）。
+- 多 ckpt TTA 集成：aug+attn 0.839/0.813、三 ckpt 0.843/0.818 —— 相对单 ckpt TTA 仅 +0.2~0.7pp，不划算。
+
+**下一批（已交付，2026-12-23；配置已冒烟）**：
+1. `V3HAR_scratch_db_rx7_recipe_aug_none`：`configs/sionna_har_v3_db_rx7_recipe_aug_none.yaml`（与 0.800 版完全同配方，仅 scene_mode=none）→ 强骨干点云净效应（预计 ~7h）。
+2. `V3HAR_scratch_db_rx7_recipe_aug_e80`：`configs/sionna_har_v3_db_rx7_recipe_aug_e80.yaml`（50→80 ep，cosine 全程）→ 延长训练探容量/欠拟合（预计 ~11h）。
+3. 任意 ckpt 复评/TTA：`python eval_v3_ckpt.py --run-dir har_eval_results/<run> --tta-rolls 0,5,-5,10,-10,15,-15,20,-20`。
+
+### 13.22 主口径切换：窗 CSI（raw）替代 Δ 基线（D92，2026-12-23）
+
+**人工指示**：「我们不能永远以Δ信号（csi_Δ = 窗 CSI − 基线）作为网络输入。我们应该以直接使用加完后的信号（窗 CSI ）为主。」
+
+**现状**：v3 至今全部下游 run 均为 `delta_baseline=true`（Δ(rt) 诊断口径）；chver4 上 raw scratch 0.139 vs Δ 0.589（§13.9）。转换到 raw 主口径需在 v3 物理升级 + rx7 + recipe_aug 下重建基线，并验证增强/点云/rx 轴在 raw 下是否仍成立。
+
+**新增 raw 配置（`delta_baseline: false`，其余与对应 Δ 版逐项一致）**：
+- `configs/sionna_har_v3_raw_rx7_recipe_aug.yaml`（raw 主旗舰：rx7 + recipe_aug + pc，50ep；对应 Δ 版 0.800/0.778）
+- `configs/sionna_har_v3_raw_rx7_recipe.yaml`（raw + recipe 无增强；隔离增强作用；对应 Δ 版 0.741/0.717）
+- `configs/sionna_har_v3_raw_rx7_recipe_aug_none.yaml`（raw + recipe_aug + scene_mode none；raw 域点云对照）
+- raw rx7 的 channel_std 统计量缓存为 `data/sionna_har_v2_stats_har_ant4_sc256_rx7_c5.npz`（无 `_db` 后缀，首次运行生成）
+- 原 Δ 待办（`V3HAR_scratch_db_rx7_recipe_aug_none` / `_e80`）暂降为备选参考。B 计划（若 raw 明显落后）：`input_mode: detrend`（仅用窗内信息、无需空室基线）可作无基线替代口径另测。
+
+**raw 主口径结果（2026-12-23，人工执行三条）**：
+
+| run | overall / macro | 对照 | train acc(末) | 耗时 |
+|:--|:--|:--|:--|:--|
+| `raw_rx7_recipe_aug`（pc） | **0.707 / 0.670** | vs Δ 版 0.800/0.778 = **−9.3 / −10.8pp**；vs old raw 0.139 = +56.8pp | 0.739 | 556 min* |
+| `raw_rx7_recipe`（无 aug） | 0.671 / 0.641 | vs raw_aug −3.6/−2.9pp | 0.999（记忆） | 190 min |
+| `raw_rx7_recipe_aug_none`（无点云） | 0.656 / 0.607 | **pc − none = +5.1pp / +6.3pp**（过 +3pp 线） | 0.671 | 392 min* |
+
+\* 三条 aug 同时跑争 CPU（各 12 worker），单独时间应更短。
+
+**判定（2026-12-23）**：
+- **raw 主口径建立：0.707 / 0.670**（rx7 + recipe_aug + pc）；相对 Δ 口径损失 −9.3pp，但远高于 chver4 raw 0.139（v3 升级 + rx7 + 配方让 raw 从不可读变为 70.7%）。差距主要在小/瞬态类：sit_down 0.357 vs Δ 0.643、stand_up 0.587 vs 0.790、fall 0.345 vs 0.548、type_keyboard 0.752 vs 0.902；静态类 stand_idle 0.996 反超 Δ 0.985。
+- raw 训练曲线末段仍升（epoch 40→50 train 0.718→0.739、loss 1.07→1.03）且 train−test gap 仅 3pp（0.739 vs 0.707）→ **raw 欠拟合/未训满**，延长训练（e80）有空间；无增强 raw overfit 到 train 0.999（test 0.671）→ 增强仍是必需。
+- **raw 域出现条件化正信号（重要、待复核）**：`raw_rx7_recipe_aug`（pc）0.707/0.670 vs `raw_rx7_recipe_aug_none` 0.656/0.607 → **pc−none = +5.1pp overall / +6.3pp macro**（首次有训练对照过 +3pp 判据）；增益集中在小/瞬态类（fall +20.2pp、bend +12.1、sit_down +11.1、stand_up +11.0、stand_idle +3.1；walk/jog/wave 仅 ~+1pp）。解释假说：raw CSI 的静态多径由房间几何主导，点云为网络提供场景几何上下文以解释/分离合信号（Δ 域已显式去掉静态背景，故 pc 无增益）。**复核缺口**：单 seed、无场景错配反捷径（本机 GPU 被他人占用，`eval_v3_ckpt.py --n-perm-rep` 待跑）、无 onehot 对照（区分几何内容 vs 额外容量/房间先验；注意生产级划分使 263/264 test 房间也在 train 出现，但 pc 为连续几何编码、无 id 查表）。
+
+**已保存 ckpt 复评（raw pc，2026-12-23，人工执行）**：
+- TTA（rolls 0,±5,±10,±15,±20）：0.707/0.670 → **0.732 / 0.696**（+2.5/+2.6pp，弱于 Δ 版 +3.6pp）。
+- **场景错配 3 次：0.7048/0.6678、0.7061/0.6698、0.7028/0.6671 vs base 0.7069/0.6700 → 平均 −0.2pp，几乎无下降** ⇒ raw pc 模型推理期**不读取**房间特定场景 token 内容（与 Δ 版 ckpt −2.0pp 不同）。
+
+**关键方法学发现（同日复核）：pc vs none 此前并非 seed 对齐对照！**
+- `PCSIJEPA.__init__` 中 pc/onehot 场景支路建参消耗全局 torch RNG，而 `torch.manual_seed` 只在 main 开头调用一次 → 同 seed 下 pc 与 none 的共享 blocks/mask_token/head 初始化权重不同，且后续 DataLoader shuffle 与增强 worker seed 也因全局 RNG 状态漂移而不同（实测同 seed：blocks.0.attn.in_proj_weight maxdiff 0.153、mask_token 0.079）。故 raw 的 pc−none +5.1pp 目前**无法排除初始化/数据序随机差异**（尤其与场景错配零下降合起来看，pc 增益可能是训练期额外 token/优化效应或 seed 波动，而非点云几何内容读取）。
+- **修正（D92b，已改代码）**：① `csi_jepa/pointcloud.py` 场景支路参数初始化前后保存/恢复 CPU RNG state → pc/onehot/none 共享模块初始化完全一致（实测 all shared keys equal、head equal，场景支路自身仍随机）；② `sionna_har_v2_downstream.py` train_loader 使用独立 `torch.Generator`（seed+1234）驱动 shuffle 与 worker seed → 数据序/增强随机序不再受模型前向 RNG 消耗影响。
+- **待办**：用修正后代码重跑 seed 对齐的 raw pc / none 对照（50ep 两条）以定条件化归属；raw e80 延长训练（配置已备好）；GPU 目前被他人占用暂未冒烟/运行。
+
+**seed 对齐复核结果（2026-12-24，人工执行对齐 A/B；e80 在跑）**：
+
+| run | overall / macro | 对照 |
+|:--|:--|:--|
+| `raw_rx7_recipe_aug_aligned`（pc，对齐初始化） | 0.680 / 0.640 | 旧 pc 0.707/0.670 → **−2.7pp** |
+| `raw_rx7_recipe_aug_none_aligned`（none，对齐初始化） | 0.677 / 0.629 | 旧 none 0.656/0.607 → **+2.1pp** |
+| **对齐 pc − none** | **+0.25pp / +1.18pp** | 旧对比 +5.1/+6.3pp（假象） |
+
+- **修正结论**：先前的 raw 域 +5.1pp/+6.3pp 条件化正信号**基本是初始化/数据序混淆造成的**（旧 pc 偏高 2.7pp、旧 none 偏低 2.1pp）；seed 对齐后 pc−none = +0.25pp overall / +1.18pp macro（未过 +3pp 判据，macro 亦不显著）→ **点云条件化在 raw 域同样无实质增益**，与 Δ 域三轴（scratch/ft/probe）结论一致。per-class 差异正负互见（fall +11.9、bend +3.8、wave +2.2、stand_idle +1.9；jog −4.3、type_keyboard −3.8、walk −0.4、walk_slow −0.3），无系统性方向 → 与"零效应"自洽。
+- **方法学教训**：单 seed 初始化/数据序漂移可造成 ±2–3pp 级差异，足以把零效应显示成 +5pp；单 seed 下 <3pp 的 pc−none 差异不可当证据。对齐修复（D92b）后仍建议多 seed（独立 train_seed，split 不变）再确认小效应。
+- 对齐后 raw pc 50ep 为 0.680/0.640（旧 0.707 是未对齐 init 的较优种子实例）；`raw_rx7_recipe_aug_e80` 正在跑（已见 57/80 epoch，train acc 0.673、loss 1.153；cosine 80ep 中段 lr 仍高，末尾退火后再看）。

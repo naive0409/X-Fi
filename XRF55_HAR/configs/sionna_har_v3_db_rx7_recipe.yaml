@@ -1,0 +1,47 @@
+seed: 3407
+data:
+  seq_dir: ../sionna_har_dataset_v3/productions
+  win_dir: ../sionna_har_dataset_v3/windows
+  env_dir: ../data/har_env_pc
+  train_frac: 0.85             # 生产级划分（三任务共用 test 生产集；README §6 红线）
+  batch_size: 64
+  num_workers: 8
+  pc_balanced: false           # pplcnt 生产级平衡子样（可选；缺省全窗+加权 CE）
+  stats_subsample: 2000        # channel_std 统计量的 train 窗子样（磁盘缓存复用）
+  cache_dir: ../sionna_har_dataset_v3/rx07_cache   # α-1: 7-RX 缓存（mmap）
+  n_rx_used: 7                 # α-1: 用全部 7 个 RX
+  mat_dir: ../data/har_env_pc_mat_5g              # mat8 条件化的 5.5GHz 材质点云（若用）
+  delta_baseline: true         # Δcsi = |窗 − 空室基线|（已知空室先验；诊断口径）
+  ant_mode: all                # v3 4D：all=4 元 ULA / ant0=首天线
+  sc_mode: full                # v3 4D：full=256 SC / mid128=中段 128 SC
+model:                         # encoder 架构；PC_pc_sionna ckpt 部分迁移（blocks/场景支路）
+  dim: 256
+  depth: 8
+  num_heads: 4
+  ffn_dim: 1024
+  dropout: 0.0
+  scene_mode: pc               # pc（主）| none | onehot；shuffled = pc 本体 + eval 场景错配
+  n_patches: 64
+  patch_size: 32
+  geo_dropout: 0.0
+har_csi:                       # α-combo: rx7 + α-3a 训练配方
+  channels: 256
+  time_steps: 300
+  grid_c: 28                   # channels=7×4×256=7168 → patch_c=256, grid (28,10)=280 tokens
+  patch_t: 30
+probe:
+  lr: 0.001
+  weight_decay: 0.01
+  epochs: 20
+finetune:                      # α-3a 训练配方: lr 1e-3 + cosine/warmup + ls + clip + 50ep
+  head_lr: 0.001
+  backbone_lr: 0.001
+  weight_decay: 0.05
+  epochs: 50
+  lr_schedule: cosine
+  warmup_epochs: 3
+  grad_clip: 1.0
+  label_smoothing: 0.1
+log:
+  save_dir: ./har_eval_results
+_variant: "v3 HAR α-combo: rx7 (all 7 RX, grid 28x10=280 CSI tokens) + recipe (lr1e-3/cosine/warmup/ls0.1/clip/wd0.05/50ep); delta(rt), scene_mode pc."

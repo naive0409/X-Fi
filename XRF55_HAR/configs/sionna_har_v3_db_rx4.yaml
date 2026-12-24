@@ -1,0 +1,45 @@
+seed: 3407
+data:
+  seq_dir: ../sionna_har_dataset_v3/productions
+  win_dir: ../sionna_har_dataset_v3/windows
+  env_dir: ../data/har_env_pc
+  train_frac: 0.85             # 生产级划分（三任务共用 test 生产集；README §6 红线）
+  batch_size: 64
+  num_workers: 8
+  pc_balanced: false           # pplcnt 生产级平衡子样（可选；缺省全窗+加权 CE）
+  stats_subsample: 2000        # channel_std 统计量的 train 窗子样（磁盘缓存复用）
+  cache_dir: ../sionna_har_dataset_v3/rx07_cache   # α-1: 7-RX 缓存（mmap）
+  n_rx_used: 4                 # α-1: 用前 4 个 RX（缺省 2）
+  mat_dir: ../data/har_env_pc_mat_5g              # mat8 条件化的 5.5GHz 材质点云（若用）
+  delta_baseline: true         # Δcsi = |窗 − 空室基线|（已知空室先验；诊断口径）
+  ant_mode: all                # v3 4D：all=4 元 ULA / ant0=首天线
+  sc_mode: full                # v3 4D：full=256 SC / mid128=中段 128 SC
+model:                         # encoder 架构；PC_pc_sionna ckpt 部分迁移（blocks/场景支路）
+  dim: 256
+  depth: 8
+  num_heads: 4
+  ffn_dim: 1024
+  dropout: 0.0
+  scene_mode: pc               # pc（主）| none | onehot；shuffled = pc 本体 + eval 场景错配
+  n_patches: 64
+  patch_size: 32
+  geo_dropout: 0.0
+har_csi:                       # 与 v1 同款通道映射（rx0+rx1 幅度 rx-major）；c) 时序保真
+  channels: 256
+  time_steps: 300              # 全库窗口恰 300 帧（零填充）
+  grid_c: 16                   # α-1 rx4: channels=4×4×256=4096 → patch_c=256, grid (16,10)=160 tokens
+  patch_t: 30                  # c) 100→30 帧（0.3s/token）：80 CSI tokens，减帧均值化抹除微扰动态
+probe:
+  lr: 0.001
+  weight_decay: 0.01
+  epochs: 20                   # 数据 ×20 vs v1；总步数仍 ~4× v1（100ep×12步）
+finetune:
+  head_lr: 0.0001
+  backbone_lr: 0.0001
+  weight_decay: 0.01
+  epochs: 20
+log:
+  save_dir: ./har_eval_results
+_variant: "sionna_har_v3 (chver=5) conditionality matrix, delta(rt) domain:
+  4 switches on (patch_diffuse/5.5GHz/4-ant ULA/80MHz-256SC); amp (2048,300) rx-major,
+  patch_c 256 / patch_t 30 -> 80 CSI tokens; tasks har/pplcnt; scene_mode none/pc/mat8."
