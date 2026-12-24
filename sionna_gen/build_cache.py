@@ -20,16 +20,37 @@ import copy
 import csv
 import json
 import os
+import shutil
 import time
 
 import numpy as np
 
-from .config import load_config, out_dirs, scene_seed
+from .config import load_config, out_dirs, scene_seed, BANDWIDTH_PRESETS
 from .scene_generator import generate_scene
 from .pointcloud_exporter import export_env_pc
 
 STAGES_DLOC = ('scenes', 'floorplans', 'tensors', 'rt')
 STAGES_ROOMS10 = ('scenes', 'floorplans', 'env_pc', 'rt')
+
+
+def _source_scene_root(cfg):
+    "复用既有 rooms10 场景库根（空 = 用 out_root 自身）。"
+    return getattr(cfg, 'scene_source_root', '') or ''
+
+
+def _copy_env_pc_from_source(cfg, sid, scene_out):
+    "从 scene_source_root 的 dataset/scene_<sid>/env_pc.npz 复制（存在返回 True）。"
+    root = _source_scene_root(cfg)
+    if not root:
+        return False
+    src = os.path.join(root, 'dataset', f'scene_{sid}', 'env_pc.npz')
+    if not os.path.exists(src):
+        return False
+    os.makedirs(scene_out, exist_ok=True)
+    dst = os.path.join(scene_out, 'env_pc.npz')
+    shutil.copy2(src, dst)
+    print(f'scene_{sid}: env_pc 复制自 {src}')
+    return True
 
 
 def main():
@@ -39,8 +60,9 @@ def main():
     ap.add_argument('--num-scenes', type=int, default=1)
     ap.add_argument('--stages', nargs='*', default=None,
                     help=f"缺省 = 布局对应全阶段（rooms10: {STAGES_ROOMS10}）")
-    ap.add_argument('--bandwidth', choices=['narrow', 'wide'], default=None,
-                    help='主口径覆盖（另一口径同 solve 顺带写出 csi_<other>.npz）')
+    ap.add_argument('--bandwidth', choices=sorted(BANDWIDTH_PRESETS), default=None,
+                    help='主口径覆盖（另一口径同 solve 顺带写出 csi_<other>.npz；'
+                         'also_write_other_preset=false 时只写主口径）')
     ap.add_argument('--human-frac', type=float, default=None,
                     help='开人体遮挡的场景占比（0-1；缺省 = cfg.human_occluder 全开/全关）')
     ap.add_argument('--overwrite', action='store_true')
@@ -54,8 +76,11 @@ def main():
     dirs = out_dirs(cfg)
     if cfg.layout == 'rooms10':
         stages = tuple(args.stages) if args.stages else STAGES_ROOMS10
-        for k in ('scenes', 'dataset', 'preview'):
-            os.makedirs(dirs[k], exist_ok=True)
+        if _source_scene_root(cfg):
+            os.makedirs(dirs['dataset'], exist_ok=True)
+        else:
+            for k in ('scenes', 'dataset', 'preview'):
+                os.makedirs(dirs[k], exist_ok=True)
     else:
         stages = tuple(args.stages) if args.stages else STAGES_DLOC
         for k in ('scenes', 'floorplan_ds', 'tensors', 'cache'):
@@ -74,7 +99,9 @@ def main():
 
     t_all = time.perf_counter()
     for sid in range(args.start, args.start + args.num_scenes):
-        scene_dir = os.path.join(dirs['scenes'], f'scene_{sid}')
+        scene_dir = (os.path.join(_source_scene_root(cfg), 'scenes', f'scene_{sid}')
+                     if _source_scene_root(cfg)
+                     else os.path.join(dirs['scenes'], f'scene_{sid}'))
         cfg_scene = cfg
         if cfg.layout == 'rooms10' and getattr(cfg, 'human_frac', None) is not None:
             cfg_scene = copy.copy(cfg)
@@ -110,21 +137,37 @@ def main():
                     write_manifest(dirs, manifest_rows)
                     manifest_rooms.add(room)
 
-            # ---- env_pc（mesh 表面采样 -> dataset/scene_<id>/env_pc.npz）
+            # ---- env_pc（mesh 表面采样 -> dataset/scene_<id>/env_pc.npz；
+            #      scene_source_root 模式 = 从既有库复制，不重采样）
             if 'env_pc' in stages:
                 pc_path = os.path.join(scene_out, 'env_pc.npz')
                 if os.path.exists(pc_path) and not args.overwrite:
                     print(f'[skip] scene_{sid} env_pc 已导出')
+                elif _copy_env_pc_from_source(cfg, sid, scene_out):
+                    pass
                 else:
                     n_full, n_faces = export_env_pc(scene_dir, pc_path, cfg, sid)
                     print(f'scene_{sid}: env_pc {n_full} pts ({n_faces} faces)')
 
-            # ---- rt（单 TX-SISO × 轨迹快照 + 人体剪枝）
+            # ---- rt（单 TX × 轨迹快照 + 人体剪枝；--stages rt 单独跑时也保证 env_pc）
             if 'rt' in stages:
+                pc_path = os.path.join(scene_out, 'env_pc.npz')
+                if not os.path.exists(pc_path):
+                    _copy_env_pc_from_source(cfg, sid, scene_out)
                 from .rt_runner import trace_scene_rooms10, append_timing
-                t = trace_scene_rooms10(scene_dir, dataset_dir, cfg_scene,
-                                        args.overwrite,
-                                        bandwidth_override=args.bandwidth)
+                # 单场景异常不终止分片（长批量任务：断点续跑时重跑同命令补齐）
+                try:
+                    t = trace_scene_rooms10(scene_dir, dataset_dir, cfg_scene,
+                                            args.overwrite,
+                                            bandwidth_override=args.bandwidth)
+                except Exception as ex:
+                    print(f'[error] scene_{sid} 异常: {ex!r:.300}', flush=True)
+                    # 清理可能残留的半成品标志，确保重跑不会 skip
+                    try:
+                        os.remove(os.path.join(scene_out, 'radio', 'run.json'))
+                    except OSError:
+                        pass
+                    t = None
                 if t:
                     append_timing(dirs, t)
         else:

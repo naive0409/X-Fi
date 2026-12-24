@@ -1,0 +1,42 @@
+# 空室 UE 定位语料 v3（sionna_loc_dataset_v3）——单一 80 MHz 口径
+# 与 v3 HAR 同源：5.5 GHz / 256 子载波 × 312.5 kHz = 80 MHz / 4 元 λ/2 ULA（UE 端）/
+# scattering_coefficient 0.4 / ITU P.2040 材质 / channel_version 5 / synthetic_array。
+# 场景与 env_pc 复用 sionna_dataset 2500 库（scene_0..999 首批 1000 场景）；
+# 不放人体（human_occluder=false + --human-frac 0）。
+layout: rooms10
+out_root: sionna_loc_dataset_v3
+scene_source_root: sionna_dataset      # 复用 <root>/scenes 与 <root>/dataset/scene_<id>/env_pc.npz
+# ---- RF（v3 物理升级）
+fc_hz: 5500000000.0                    # 5.5 GHz（802.11ac UNII）
+n_subcarriers: 256
+delta_f_hz: 312500.0                   # SCS 312.5 kHz → 80 MHz
+bandwidth_preset: bw80                 # BANDWIDTH_PRESETS['bw80'] = 312.5e3
+also_write_other_preset: false         # 只写 80 MHz 口径（不双写 narrow/wide）
+normalize_delays: false                # 保留绝对到达相位（TOF）
+# ---- 天线：TX 单天线；UE 4 元 λ/2 ULA（1 行 × 4 列，iso V）
+tx_rows: 1
+tx_cols: 1
+tx_spacing_wl: 0.5
+tx_pattern: iso
+tx_polarization: V
+rx_rows: 1
+rx_cols: 4
+rx_spacing_wl: 0.5
+rx_pattern: iso
+rx_polarization: V
+synthetic_array: true
+# ---- 射追（与 v3 HAR 主解同设置）
+max_depth: 3
+samples_per_src: 1000000
+rt_rx_chunk: 30                        # 480 快照 = 16×30 均等分块（diffuse 采样口径一致；
+                                       # 30 使单块显存峰值 ~5.7GB——兼容被占用的 GPU）
+los: true
+specular_reflection: true
+diffuse_reflection: true               # v3 漫散射开启（scattering_coefficient 0.4 生效）
+refraction: true
+diffraction: false
+scatter_coeff: 0.4                     # 墙面/家具 scattering_coefficient（ITU 默认 0）
+channel_version: 5
+# ---- 任务口径（空室、无人体）
+human_occluder: false
+snr_tiers_db: [0, 10, 20, 30]

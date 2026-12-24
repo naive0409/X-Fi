@@ -990,3 +990,92 @@ for k in {0..11}; do
       --phase produce --worker $k > $DS/worker_s3_$k.log 2>&1 &
 done
 ```
+
+
+## ⚡ Phase LOC v3：空室 UE 定位语料（5.5 GHz / 80 MHz / 4 元 ULA，2026-12-24 交付）
+
+### 目标与来源
+
+`sionna_loc_dataset_v3`：**1000 场景（scene_0 … scene_999）× 480 快照**空室 UE
+定位语料。场景/轨迹/点云直接复用 `sionna_dataset`（rooms10 配方同一 2500 库，
+scene id 一一配对；`env_pc.npz` 逐位复制）。方案 A 拓扑：1 固定 TX（`aps[0]`，
+高 2.12 m，单天线）+ 1 沿既有 480 快照轨迹移动的 UE，UE 端装 **4 元 λ/2 ULA**
+（`rx_rows=1, rx_cols=4, spacing_wl=0.5, pattern=iso, polarization=V,
+synthetic_array=True`）。**不放人体**（`human_occluder=false`、`--human-frac 0`、
+`human_blockage: null`；v3 `body_fidelity=patch_diffuse` 无人体不适用）。
+
+### RF 口径（v3 物理升级，与 HAR v3 同设置）
+
+fc **5.5 GHz**；**256 SC × 312.5 kHz = 80 MHz**（`subcarrier_offsets_hz =
+(k−127.5)×312500 Hz`，无 DC bin，跨度 79.6875 MHz）；`max_depth=3`、
+`samples_per_src=1e6`、**`scattering_coefficient=0.4` + `diffuse_reflection=True`**
+（v3 HAR 主解同款）、ITU P.2040 材质（scene.xml 原值，无材质抖动）、
+`refraction=True`、`diffraction=False`、`synthetic_array=True`、
+`channel_version=5`。只写 `bw80` 一个带宽口径（不双写 narrow/wide）。
+
+### 代码改动
+
+- **`config.py`**：`BANDWIDTH_PRESETS` 新增 `'bw80': 312.5e3`；`GenConfig` 新字段
+  `bandwidth_preset='narrow'` / `also_write_other_preset=True`（旧行为默认）/
+  `scatter_coeff=0.0`（0=不改材质）/ `channel_version=5` / `scene_source_root=''`
+  （复用既有场景库根：含 `scenes/` 与 `dataset/scene_<id>/env_pc.npz`）；
+  `load_config` 加 YAML 科学计数法 str 类型护栏（HarGenConfig 同款）。
+- **`build_cache.py`**：`--bandwidth` 可选值扩展为 preset 全集（含 bw80）；
+  `scene_source_root` 模式从源库读 `scenes/scene_<id>`、复制 `env_pc.npz`
+  （`--stages rt` 单独跑也保证复制）；`env_pc` 阶段在源存在时复制而非重采样；
+  `--stages` 缺省/旧 dloc 路径保持不变。
+- **`rt_runner.py::trace_scene_rooms10` 多天线输出**：
+  1. `_solve`：cir 按 `har_rt._cir_to_csi` 的 size+tau 一致性规则归一为
+     `(n_rx, n_ant, P)` 系数 + tau（synthetic_array 实测 tau 阵列级 `(n_rx,1,P)`
+     → 广播到 `(n_rx,n_ant,P)`）；
+  2. `_truncate`：逐快照按**跨天线总能量**排序保留 `N_PATH_SLOTS=26` 径，保留
+     天线维与 tau 对齐、不足补零；
+  3. `synth_csi`：全向量化 `einsum`（无逐链路 Python 循环）→ `ideal_csi
+     (480,4,256) c64`、`estimated_csi (4,480,4,256) c64`（4 档 SNR 0/10/20/30 dB，
+     原 noiseless/AWGN 公式与 nmse_db 不变）；n_ant=1 时 squeeze 回旧形
+     `(480,256)/(4,480,256)` 保持兼容；
+  4. `sidecar_pc.npz`：`p1_stats` 泛化为 `(n_ant,8)`（v3 → (4,8)；SISO 仍 (1,8)），
+     `p2_stats (3,)` 不变；`bandwidth_preset` 修正为实际 preset（旧代码硬编码
+     'narrow'）；
+  5. `link_summary.csv` 列名列序与旧定位库完全一致；`sum_path_gain_db` 定义 =
+     `10 log10(mean_a Σ_p |coef_a,p|²)`（天线平均，`run.json` 注明）；人体相关列
+     0 占位（`human_yaw_rad` 沿用旧库无人体行 = 轨迹 heading yaw）；
+  6. `csi.npz::metadata_json` 与 `run.json` 记录 `frequency_hz=5.5e9`、
+     `bandwidth={preset:'bw80',n_subcarriers:256,delta_f_hz:312500.0}`、
+     `rx_array={num_rows:1,num_cols:4,spacing_wl:0.5,synthetic_array:true}`、
+     `channel_version:5`、`human_blockage:null`（+ `diffuse_reflection` /
+     `scattering_coefficient`）。
+- **`loc_v3_bw80.yaml`**：v3 定位预设（`out_root=sionna_loc_dataset_v3`、
+  `scene_source_root=sionna_dataset`、`rt_rx_chunk=30`——480=16×30 均等块，
+  峰值显存 ~5.7 GB 兼容被占用的卡；diffuse 开启后分块须固定以保持采样口径一致）。
+
+### 冒烟验收（scene_0，全过）
+
+`ideal_csi (480,4,256) c64` / `estimated_csi (4,480,4,256) c64`，无 NaN/Inf；
+4 天线复相关非对角 0.05–0.40、逐快照相邻阵元相位差 std ~1.3 rad（非退化互异）；
+`subcarrier_hz` 跨度 79.6875 MHz、中心 5.5e9、offsets 逐元素匹配；`link_summary.csv`
+480 行、`ue_x/y/z` 与轨迹最大差 5e-7（6 位小数舍入）；`env_pc.npz` 与源逐位一致
+（`xyz_fps (2048,3)`）；`run.json`/`metadata_json` 口径齐全；无 `csi_wide/narrow`
+残留；SISO+narrow 兼容配置回测形状 `(480,256)/(4,480,256)`、p1 `(1,8)` 正常。
+
+### 量产与 QC
+
+- **规模**：1000 场景 × 480 快照 = 480,000 快照；磁盘 **~18 GB**（~18 MB/场景）；
+  `rt_timing.csv` 1000 行无重复。单场景 `solve_s` mean 13.25 s（p50 13.08 /
+  p90 16.72 / max 25.56）、`cfr_s` mean 1.21 s（p90 1.29 / max 2.13）——矢量合成
+  达"个位数到十几秒"目标。
+- **量产 wall**：12:12:23 → 14:22:18 ≈ 2 h10 m。GPU0 分片 0–499 完成（6828 s）；
+  GPU1 分片 500–952 后因**共享卡上他人进程占 17 GB 显存**触发 drjit CUDA OOM
+  （进程级不可捕获），缺失 953–999 由 GPU0 断点续跑 423 s 补齐。教训：共享 GPU
+  批量任务用 `rt_rx_chunk=30`（峰值显存 ~5.7 GB）+ 周期检查点/断点续跑。
+- **全量 QC**（`qc_loc_v3.py` 逐场景读 18 GB）：999 场景全项通过 + 1 个继承零径
+  场景 scene_29（源 rooms10 封闭 TX 几何，旧库同 id 亦 `snapshots_with_paths=0`
+  全零 CSI；非 v3 问题，训练按 `valid_snapshot.any()` / `snapshots_with_paths>0`
+  过滤）。旧库 0–999 其余 7 个旧零径场景在 v3 diffuse 下已获得路径
+  （124:8/480，195:278/480，225/382/901/979:480/480）。全量检查项：形状/类型/
+  有限性、频率轴与 offsets、`metadata_json`/`run.json` 口径、CSV 480 行且 UE
+  轨迹一致（≤1e-5）、`env_pc` 与源逐位一致、sidecar 形状、无 narrow/wide 残留、
+  非零场景 4 天线响应非退化互异。
+- **数据交付**：`sionna_loc_dataset_v3`（README 随数据分发）；同步目标
+  `/mnt/DataDrive164/wr/sionna_loc_dataset_v3`（本生成机 `/mnt/DataDrive164`
+  未挂载，需在挂载该盘的机器执行复制）。

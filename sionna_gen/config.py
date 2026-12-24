@@ -25,8 +25,10 @@ N_PATH_SLOTS = 26                   # cir 径槽位（10rooms 同款）
 CIR_MAX_PATHS = N_PATH_SLOTS
 BANDWIDTH_PRESETS = {
     # 'narrow' = dataset_10rooms 同款（SCS 30kHz）；'wide' = 100MHz（形状不变）
+    # 'bw80' = 80MHz（SCS 312.5kHz；v3 定位语料，256 子载波 → 5.5GHz 802.11ac 口径）
     'narrow': 30e3,
     'wide': 390.625e3,
+    'bw80': 312.5e3,
 }
 # 人体 8 段轮廓 [z_m, 横向半径_m, 前后半径_m]（dataset_10rooms run.json 逐值同源）
 HUMAN_PROFILE = (
@@ -80,6 +82,12 @@ class GenConfig:
                                         # 见 rt_runner._human_blocks_sight——UE 本体在
                                         # 人体轮廓内，端点触及不能作判据）
     snr_tiers_db: tuple = (0, 10, 20, 30)   # estimated_csi 的 4 档 SNR（10rooms 同款）
+    bandwidth_preset: str = 'narrow'        # 主带宽口径（BANDWIDTH_PRESETS 键）；--bandwidth 可覆盖
+    also_write_other_preset: bool = True    # 同 solve 双写另一口径（narrow<->wide）；v3 定位语料关
+    scatter_coeff: float = 0.0              # 墙面/家具 scattering_coefficient（0 = 不改材质，旧行为）
+    channel_version: int = 5                # 信道装配版本（写入 run.json / metadata_json）
+    scene_source_root: str = ''             # 复用既有 rooms10 场景库根（含 scenes/ 与 dataset/env_pc）；
+    #                                         空 = 用 out_root 自身（scenes 阶段生成 / env_pc 现导出）
     # ---- 环境点云（替代 Isaac lidar：mesh 表面采样；每场景一张静态图）
     pc_full_points: int = 40960     # 全分辨率表面采样点数
     pc_fps_points: int = 2048       # FPS 下采样（模型输入规模）
@@ -142,6 +150,18 @@ def load_config(path=None):
             raise KeyError(f'未知配置键: {sorted(unk)}')
         for k, v in over.items():
             setattr(cfg, k, v)
+        # 类型护栏：PyYAML 把 8e-4 / 5.5e9 这类无小数点科学计数法解析为 str，
+        # 按 dataclass 字段标注强制转回数值（HarGenConfig 同款护栏）。
+        ann = {f.name: f.type for f in fields(GenConfig)}
+        for k, v in vars(cfg).items():
+            t = str(ann.get(k, ''))
+            try:
+                if 'float' in t and isinstance(v, str):
+                    setattr(cfg, k, float(v))
+                elif 'int' in t and isinstance(v, str):
+                    setattr(cfg, k, int(float(v)))
+            except (TypeError, ValueError):
+                pass
     return cfg
 
 

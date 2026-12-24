@@ -162,16 +162,21 @@ def trace_scene_rooms10(scene_dir, dataset_dir, cfg, overwrite=False,
     内存中用于 CSI 合成与统计，信道元数据在 link_summary.csv）。
 
     产物（dataset_dir/scene_<id>/radio/）：
-      csi.npz          ideal_csi (T,256) c64 / estimated_csi (4,T,256) c64 /
+      csi.npz          ideal_csi (T,n_ant,256) c64（n_ant=1 时 (T,256) 保持旧形）/
+                       estimated_csi (4,T,n_ant,256) c64（n_ant=1 时 (4,T,256)）/
                        valid_snapshot (T,) / subcarrier_offsets_hz / subcarrier_hz /
                        pilot_symbols / noise_variance (4,) / target_snr_db / nmse_db /
-                       metadata_json（含 bandwidth_preset）
+                       metadata_json（含 bandwidth_preset/rx_array/channel_version）
       csi_<other>.npz  双口径另一 preset 同 schema（also_write_other_preset 时）
       link_summary.csv 镜像 10rooms 列（los/num_paths/first_path_delay_ns/
                        sum_path_gain_db/human 位姿/UE 坐标/时间戳）
-      run.json         镜像 10rooms 键
-      （上级目录）sidecar_pc.npz：p1_stats (1,8)（窄带口径，前 90% 快照）+
+      run.json         镜像 10rooms 键（+ rx_array/channel_version/human_blockage）
+      （上级目录）sidecar_pc.npz：p1_stats (n_ant,8)（前 90% 快照）+
                        p2_stats (3,)（n_paths/first_delay_ns/mean_gain_db）
+
+    多天线（v3 loc，cfg.rx_rows×cfg.rx_cols>1）：cir 布局按 har_rt._cir_to_csi
+    同规则归一为 (n_rx,n_ant,P) + tau；逐快照按跨天线总能量保留 N_PATH_SLOTS
+    径（保留天线维与 tau 对齐）；CSI 频域合成全程向量化（无逐链路循环）。
 
     返回 timing dict（append_timing 用）。"""
     import json as _json
@@ -190,11 +195,16 @@ def trace_scene_rooms10(scene_dir, dataset_dir, cfg, overwrite=False,
         print(f'[skip] {scenario} 已有 radio 产物')
         return None
 
+    n_ant = int(cfg.rx_rows) * int(cfg.rx_cols)        # UE 天线数（ULA: 1×n_ula）
     preset_main = (bandwidth_override or getattr(cfg, 'bandwidth_preset', 'narrow'))
-    preset_other = 'wide' if preset_main == 'narrow' else 'narrow'
+    also_other = bool(getattr(cfg, 'also_write_other_preset', True))
+    preset_other = ({'narrow': 'wide', 'wide': 'narrow'}.get(preset_main)
+                    if also_other else None)
     df_main = BANDWIDTH_PRESETS[preset_main]
-    df_other = BANDWIDTH_PRESETS[preset_other]
+    df_other = BANDWIDTH_PRESETS[preset_other] if preset_other else None
     freqs = _band_freqs(cfg.n_subcarriers, df_main, cfg.fc_hz)
+    scatter_coeff = float(getattr(cfg, 'scatter_coeff', 0.0) or 0.0)
+    channel_version = int(getattr(cfg, 'channel_version', 5))
 
     ap = meta['aps'][0]                                   # rooms10：恒单 TX
     traj = meta['trajectory']
@@ -220,6 +230,10 @@ def trace_scene_rooms10(scene_dir, dataset_dir, cfg, overwrite=False,
                                   vertical_spacing=cfg.rx_spacing_wl,
                                   horizontal_spacing=cfg.rx_spacing_wl,
                                   pattern=cfg.rx_pattern, polarization=cfg.rx_polarization)
+        if scatter_coeff > 0:
+            # 墙面/家具 scattering_coefficient（v3 物理升级 = 0.4；ITU 默认 0 无漫散射）
+            from .har_rt import set_scatter_coefficient
+            set_scatter_coefficient(sc, scatter_coeff)
         sc.add(Transmitter(name='tx', position=mi.Point3f(float(ap['x']), float(ap['y']),
                                                           float(ap['z'])),
                            orientation=mi.Point3f(0.0, 0.0, 0.0)))
@@ -242,30 +256,60 @@ def trace_scene_rooms10(scene_dir, dataset_dir, cfg, overwrite=False,
         a = np.asarray(a)
         if a.ndim == 6:                                        # [rx,ant,tx,ant,P,1]
             a = a[..., 0]
-        return a.reshape(n_rx, -1), np.asarray(tau).reshape(n_rx, -1)
+        tau = np.asarray(tau)
+        a_flat = a.ravel()
+        tau_flat = tau.ravel()
+        # 布局归一（同 har_rt._cir_to_csi：size + tau 一致性消歧）——
+        # 4 元 ULA 实测 a (n_rx,n_ant,1,1,P)、tau (n_rx,1,P)
+        cands = []
+        if a_flat.size % (n_rx * n_ant) == 0:
+            cands.append((n_rx, n_ant, a_flat.size // (n_rx * n_ant)))
+        if a_flat.size % n_rx == 0:
+            cands.append((n_rx, 1, a_flat.size // n_rx))
+        chosen = None
+        for shp in cands:
+            n_el = shp[0] * shp[1] * shp[2]
+            if tau_flat.size in (n_el, shp[0] * shp[2] * shp[1], shp[0] * shp[2]):
+                chosen = shp
+                break
+        if chosen is None:
+            chosen = cands[-1]
+        coef = a_flat.reshape(chosen).astype(np.complex64)      # (n_rx, na, P)
+        if tau_flat.size == chosen[0] * chosen[1] * chosen[2]:
+            tau_a = tau_flat.reshape(chosen).astype(np.float64)  # 逐天线 tau
+        else:                                                    # 阵列级 tau (n_rx,P)
+            tau_rx = tau_flat.reshape(chosen[0], chosen[2]).astype(np.float64)
+            tau_a = np.broadcast_to(tau_rx[:, None, :], chosen).copy()
+        return coef, tau_a
 
     def _truncate(coef, tau):
-        "能量序截断/补零到 N_PATH_SLOTS（|coef| 降序，无效 tau=0 排尾）。"
-        v = tau > 0.0
-        key = np.where(v, np.abs(coef), -np.inf)
-        k = min(coef.shape[1], N_PATH_SLOTS)
+        "跨天线总能量序截断/补零到 N_PATH_SLOTS；保留天线维与 tau 对齐。"
+        # coef (N, A, P) / tau (N, A, P) → coef (N, A, 26), tau (N, A, 26), valid (N, 26)
+        v = (tau > 0.0).any(axis=1)                             # (N, P)
+        energy = (np.abs(coef) ** 2).sum(axis=1)                # (N, P) 跨天线总能量
+        key = np.where(v, energy, -np.inf)
+        k = min(coef.shape[2], N_PATH_SLOTS)
         order = np.argsort(-key, axis=1, kind='stable')[:, :k]
-        coef = np.take_along_axis(coef, order, axis=1)
-        tau = np.take_along_axis(tau, order, axis=1)
+        coef = np.take_along_axis(coef, order[:, None, :], axis=2)
+        tau = np.take_along_axis(tau, order[:, None, :], axis=2)
         v = np.take_along_axis(v, order, axis=1)
         if k < N_PATH_SLOTS:                       # 路径数不足 26 -> 右侧补零槽
             pad = N_PATH_SLOTS - k
-            coef = np.concatenate([coef, np.zeros((len(coef), pad), dtype=coef.dtype)],
-                                  axis=1)
-            tau = np.concatenate([tau, np.zeros((len(tau), pad), dtype=tau.dtype)],
-                                 axis=1)
-            v = np.concatenate([v, np.zeros((len(v), pad), dtype=v.dtype)], axis=1)
+            coef = np.concatenate([
+                coef, np.zeros((coef.shape[0], coef.shape[1], pad), dtype=coef.dtype)],
+                axis=2)
+            tau = np.concatenate([
+                tau, np.zeros((tau.shape[0], tau.shape[1], pad), dtype=tau.dtype)],
+                axis=2)
+            v = np.concatenate([v, np.zeros((v.shape[0], pad), dtype=v.dtype)], axis=1)
         return coef, tau, v
 
     # ---- solve A：无人体；T 个快照位置分块 batched solve。候选路径张量显存
     #      ∝ rx数 × samples_per_src（480 全批量 @1e6 远超 24GB 卡——实测 jit_malloc
-    #      8GiB 单块失败），按 rt_rx_chunk 分块；deterministic+seed 的候选射线只由
-    #      src 决定、与目标分批无关——分块不改变逐 RX 结果（有冒烟 bitwise 校验）。
+    #      8GiB 单块失败），按 rt_rx_chunk 分块。specular-only 时 deterministic+seed
+    #      的候选射线只由 src 决定、分块不改变逐 RX 结果；开启 diffuse_reflection
+    #      后漫散射采样按源数分配，逐块需固定 rt_rx_chunk（v3：60 = 480/8 均等块）
+    #      以保证全轨迹口径一致。
     scene_xml_path = os.path.join(scene_dir, 'scene.xml')
     rx_chunk = max(1, int(getattr(cfg, 'rt_rx_chunk', 64)))
     coef_c, tau_c, valid_c = [], [], []
@@ -350,10 +394,18 @@ def trace_scene_rooms10(scene_dir, dataset_dir, cfg, overwrite=False,
 
     # ---- CSI 频域合成（剪枝后系数——cir<->csi 严格互推）
     def synth_csi(freqs_):
-        ph = np.exp(-2j * np.pi * freqs_[None, None, :] * tau[:, :, None])
-        return (coef[:, :, None] * ph).sum(axis=1)          # (T, F) complex
+        "矢量合成：coef (T,A,P) × exp(-2jπ f τ) → (T,A,F) complex128。"
+        if n_ant > 1 and np.array_equal(tau, np.broadcast_to(tau[:, :1, :], tau.shape)):
+            # 阵列级 tau（synthetic_array 实测共享）→ 共享相位场，省 4× 内存
+            ph = np.exp(-2j * np.pi * freqs_[None, None, :] * tau[:, 0, :, None])
+            return np.einsum('tap,tpf->taf', coef, ph)
+        ph = np.exp(-2j * np.pi * tau[:, :, :, None] * freqs_[None, None, None, :])
+        return np.einsum('tap,tapf->taf', coef, ph)
 
     noise_rng = np.random.RandomState(seed + 5)
+    rx_array = {'num_rows': int(cfg.rx_rows), 'num_cols': int(cfg.rx_cols),
+                'spacing_wl': float(cfg.rx_spacing_wl),
+                'synthetic_array': bool(cfg.synthetic_array)}
 
     def csi_product(ideal, preset_name, freqs_, df):
         offsets = freqs_ - cfg.fc_hz
@@ -368,11 +420,21 @@ def trace_scene_rooms10(scene_dir, dataset_dir, cfg, overwrite=False,
         md = _json.dumps({
             'bandwidth_preset': preset_name, 'fc_hz': cfg.fc_hz,
             'n_subcarriers': cfg.n_subcarriers, 'delta_f_hz': float(df),
+            'frequency_hz': float(cfg.fc_hz),
+            'bandwidth': {'preset': preset_name,
+                          'n_subcarriers': int(cfg.n_subcarriers),
+                          'delta_f_hz': float(df)},
+            'rx_array': rx_array,
+            'channel_version': channel_version,
+            'human_blockage': None,
             'csi_definition': 'ideal = sum_p coef*exp(-2j pi f tau) over valid paths; '
                               'estimated = ideal + AWGN(tier); pilot-LS at unit pilots',
             'scene_id': int(meta['scene_id'])})
+        # n_ant=1 保持旧形 (T,F)/(4,T,F)；多天线 (T,A,F)/(4,T,A,F)
+        ideal_out = ideal[:, 0, :] if n_ant == 1 else ideal
+        est_out = est[:, :, 0, :] if n_ant == 1 else est
         return {
-            'ideal_csi': ideal, 'estimated_csi': est,
+            'ideal_csi': ideal_out, 'estimated_csi': est_out,
             'valid_snapshot': (valid.any(axis=1)),
             'subcarrier_offsets_hz': offsets.astype(np.float64),
             'subcarrier_hz': freqs_.astype(np.float64),
@@ -385,9 +447,10 @@ def trace_scene_rooms10(scene_dir, dataset_dir, cfg, overwrite=False,
         }, nv
 
     ideal_main = synth_csi(freqs).astype(np.complex64)
+    print(f'  synth: ideal {ideal_main.shape} c64')
     csi_main, _ = csi_product(ideal_main, preset_main, freqs, df_main)
     np.savez_compressed(os.path.join(radio_dir, 'csi.npz'), **csi_main)
-    if getattr(cfg, 'also_write_other_preset', True):
+    if preset_other is not None:
         other_freqs = _band_freqs(cfg.n_subcarriers, df_other, cfg.fc_hz)
         ideal_other = synth_csi(other_freqs).astype(np.complex64)
         csi_other, _ = csi_product(ideal_other, preset_other, other_freqs, df_other)
@@ -400,6 +463,16 @@ def trace_scene_rooms10(scene_dir, dataset_dir, cfg, overwrite=False,
     #      link_summary.csv：los/num_paths/first_path_delay_ns/sum_path_gain_db/
     #      human 位姿/UE 坐标）。run.json 如实注明。
 
+    # ---- 逐快照标量（向量化；link_summary 与 sidecar 共用）
+    n_paths_v = valid.sum(axis=1).astype(np.int64)
+    tau_valid = np.where(valid[:, None, :], tau, np.inf)        # (T, A, P)
+    tau_min_v = tau_valid.min(axis=(1, 2))
+    tau_min_v = np.where(np.isfinite(tau_min_v), tau_min_v, 0.0)
+    p_ant = (np.abs(coef) ** 2).sum(axis=2)                     # (T, A) 逐天线路径能量
+    gain_lin = p_ant.mean(axis=1)                               # 天线平均（旧口径兼容）
+    gain_db_v = np.where(n_paths_v > 0,
+                         10.0 * np.log10(np.maximum(gain_lin, 1e-30)), -300.0)
+
     # ---- link_summary.csv（10rooms 同列）
     with open(os.path.join(radio_dir, 'link_summary.csv'), 'w', newline='') as f:
         w = csv.writer(f)
@@ -409,14 +482,10 @@ def trace_scene_rooms10(scene_dir, dataset_dir, cfg, overwrite=False,
                     'human_z_m', 'human_yaw_rad', 'los_without_human',
                     'los_blocked_by_human'])
         for i in range(T):
-            n_paths = int(valid[i].sum())
-            first = float(tau[i][valid[i]].min()) if n_paths else 0.0
-            gain = 10.0 * np.log10(max(float((np.abs(coef[i][valid[i]]) ** 2).sum()),
-                                       1e-30)) if n_paths else -300.0
             w.writerow([i, capture_t[i] + cfg.sensor_time_offset_s, capture_t[i],
                         f'{ue_xyz[i, 0]:.6f}', f'{ue_xyz[i, 1]:.6f}', f'{ue_xyz[i, 2]:.6f}',
-                        int(los[i]), n_paths, f'{d_3d[i] / C_M_S * 1e9:.6f}',
-                        f'{first * 1e9:.6f}', f'{gain:.6f}',
+                        int(los[i]), int(n_paths_v[i]), f'{d_3d[i] / C_M_S * 1e9:.6f}',
+                        f'{tau_min_v[i] * 1e9:.6f}', f'{gain_db_v[i]:.6f}',
                         f'{human_rows[i, 0]:.6f}', f'{human_rows[i, 1]:.6f}',
                         f'{human_rows[i, 2]:.6f}', f'{yaw_t[i]:.6f}',
                         int(los_without_human[i]), int(blocked[i])])
@@ -436,15 +505,22 @@ def trace_scene_rooms10(scene_dir, dataset_dir, cfg, overwrite=False,
             'seed': int(seed),
             'max_reflections': cfg.max_depth,
             'path_gain_db_definition':
-                '10 log10(sum of squared path coefficient magnitudes)',
+                ('10 log10(mean over RX antennas of sum of squared path coefficient '
+                 'magnitudes)' if n_ant > 1 else
+                 '10 log10(sum of squared path coefficient magnitudes)'),
             'timing': 'Independent quasi-static RT snapshots at trajectory sample times',
             'los_snapshots': int(los.sum()),
             'snapshots_with_paths': int(valid.any(axis=1).sum()),
             'snapshots': int(T),
-            'bandwidth': {'preset': preset_main, 'n_subcarriers': cfg.n_subcarriers,
-                          'delta_f_hz': float(df_main),
-                          'also_written': preset_other if
-                          getattr(cfg, 'also_write_other_preset', True) else None},
+            'bandwidth': ({'preset': preset_main, 'n_subcarriers': cfg.n_subcarriers,
+                           'delta_f_hz': float(df_main)}
+                          | ({'also_written': preset_other} if preset_other else {})),
+            'rx_array': rx_array,
+            'tx_array': {'num_rows': int(cfg.tx_rows), 'num_cols': int(cfg.tx_cols),
+                         'spacing_wl': float(cfg.tx_spacing_wl)},
+            'channel_version': channel_version,
+            'diffuse_reflection': bool(cfg.diffuse_reflection),
+            'scattering_coefficient': scatter_coeff if scatter_coeff > 0 else None,
             'human_blockage': None if not cfg.human_occluder else {
                 'model': 'Rigid upright pedestrian profile (8-segment, 10rooms-same), '
                          'in-scene absorber mesh, per-snapshot solve, yaw follows '
@@ -464,19 +540,17 @@ def trace_scene_rooms10(scene_dir, dataset_dir, cfg, overwrite=False,
     # ---- sidecar_pc.npz（P1/P2 物理辅助目标；只取前 90% 快照——train 块纪律）
     n_train = int(round(T * 0.9))
     n_bands = cfg.n_subcarriers // 32                     # 256/32 = 8 频带（=CSI patch_t）
-    p1 = np.abs(ideal_main[:n_train]).reshape(n_train, n_bands, 32).mean(axis=(0, 2))
-    p1 = p1[None, :].astype(np.float32)                   # (1, 8) 单 TX 槽位
-    n_paths_tr = valid[:n_train].sum(axis=1).astype(np.float32)
-    first_tr = np.array([tau[i][valid[i]].min() * 1e9 if valid[i].any() else 0.0
-                         for i in range(n_train)], dtype=np.float32)
-    gain_tr = np.array([10.0 * np.log10(max(float((np.abs(coef[i][valid[i]]) ** 2).sum()),
-                                            1e-30)) if valid[i].any() else -300.0
-                        for i in range(n_train)], dtype=np.float32)
+    p1 = np.abs(ideal_main[:n_train]).reshape(
+        n_train, n_ant, n_bands, 32).mean(axis=(0, 3))
+    p1 = p1.astype(np.float32)                            # (n_ant, 8)；SISO=(1,8) 旧形
+    n_paths_tr = n_paths_v[:n_train].astype(np.float32)
+    first_tr = (tau_min_v[:n_train] * 1e9).astype(np.float32)
+    gain_tr = gain_db_v[:n_train].astype(np.float32)
     p2 = np.array([n_paths_tr.mean(), float(np.median(first_tr)), gain_tr.mean()],
                   dtype=np.float32)                       # (3,)
     np.savez_compressed(os.path.join(os.path.dirname(radio_dir), 'sidecar_pc.npz'),
                         p1_stats=p1, p2_stats=p2, n_snapshots_train=n_train,
-                        bandwidth_preset='narrow')
+                        bandwidth_preset=preset_main)
 
     t_end = time.perf_counter()
     solve_s = t_A - t0
@@ -486,7 +560,7 @@ def trace_scene_rooms10(scene_dir, dataset_dir, cfg, overwrite=False,
               'prune_s': round(prune_s, 2), 'n_ue': T, 'n_ap': 1,
               'human': bool(cfg.human_occluder)}
     print(f'{scenario}: solveA {solve_s:.1f}s + human/post {post_s:.1f}s '
-          f'-> csi (T={T}, P={P}, cir 不落盘); LOS {int(los.sum())}/{T}, '
+          f'-> csi (T={T}, A={n_ant}, P={P}, cir 不落盘); LOS {int(los.sum())}/{T}, '
           f'human-blocked {int(blocked.sum())}')
     return timing
 
