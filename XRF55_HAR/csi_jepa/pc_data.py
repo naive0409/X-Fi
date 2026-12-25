@@ -42,15 +42,27 @@ def _labels_from_link_summary(link_csv):
 
 
 def _csi_rows(csi_npz, snr_tier=20):
-    """csi.npz -> (T, 2, 256) float32（estimated_csi 第 snr_tier 档的 re/im 行）。"""
+    """csi.npz -> (T, 2*ant, 256) float32（estimated_csi 第 snr_tier 档的 re/im 行）。
+
+    旧库（SISO）：est (T,256) -> (T,2,256) [re, im]。
+    loc_v3（4 元 ULA）：est (T,4,256) -> (T,8,256) **ant-major 交错**
+    [a0_re, a0_im, a1_re, a1_im, ...]——配合 patch_c=2 时每个 token 覆盖
+    同一阵元的 re/im 两行（grid_c=4 × grid_t=8 = 32 CSI tokens）。"""
     with np.load(csi_npz) as f:
         tiers = list(f['target_snr_db'])
         ti = tiers.index(snr_tier) if snr_tier in tiers else 1
-        est = f['estimated_csi'][ti]                     # (T, 256) complex64
+        est = f['estimated_csi'][ti]                     # (T,256) | (T,A,256)
         offsets = f['subcarrier_offsets_hz']
-    out = np.empty((est.shape[0], 2, est.shape[1]), dtype=np.float32)
-    out[:, 0, :] = est.real
-    out[:, 1, :] = est.imag
+    if est.ndim == 2:
+        out = np.empty((est.shape[0], 2, est.shape[1]), dtype=np.float32)
+        out[:, 0, :] = est.real
+        out[:, 1, :] = est.imag
+        return out, offsets
+    assert est.ndim == 3, f'unsupported estimated_csi shape {est.shape}'
+    T, A, K = est.shape
+    out = np.empty((T, 2 * A, K), dtype=np.float32)
+    out[:, 0::2, :] = est.real                            # ant a -> row 2a (re)
+    out[:, 1::2, :] = est.imag                            # ant a -> row 2a+1 (im)
     return out, offsets
 
 
@@ -70,11 +82,25 @@ class PCSceneCorpus:
 
     def __init__(self, rooms10_root=None, sionna_root=None,
                  env_cache=ROOMS10_ENV_CACHE, snr_tier=20,
-                 include_rooms10=None, max_scenes=None):
+                 include_rooms10=None, max_scenes=None,
+                 exclude_scenes=None, env_mat_dir=None, env_mat_mode='mat6',
+                 env_mat_stats=None):
         """include_rooms10 缺省 = rooms10_root 是否显式给出（防误混源：config 不写
         rooms10_root 时语料 = 纯 sionna 生成库；写了的 config 显式带 rooms10）。
-        max_scenes：sionna 场景按数值 id 截断前 N 个（小规模验证/分批用）。"""
+        max_scenes：sionna 场景按数值 id 截断前 N 个（小规模验证/分批用）。
+        exclude_scenes：要剔除的 scene 数值 id 列表（loc_v3 剔除全零径 scene_29）。
+        env_mat_dir / env_mat_mode：材质点云目录（scene_<id>.npz），
+          mat6 = xyz+σ,ε,t（ChannelFM-GT 式）；mat7 = mat6 + I_tx 列。
+        env_mat_stats：材质/辐射列标准化统计 npz（train 场景统计；log10(σ)
+          后逐列 mean/std）——D94b 修复 metal σ=1e7 量纲爆炸。"""
         self.scenes = []            # dict(source, key, dir, csi_path, cir_path, env_path)
+        self.env_mat_dir = env_mat_dir
+        self.env_mat_mode = env_mat_mode
+        self._mat_norm = None
+        if env_mat_stats:
+            with np.load(env_mat_stats) as f:
+                self._mat_norm = (f['mean'].astype(np.float32),
+                                  f['std'].astype(np.float32))
         default_r10 = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             '..', '3D_dataset', 'dataset_10rooms')
@@ -98,6 +124,10 @@ class PCSceneCorpus:
             sds = [sd for sd in glob.glob(os.path.join(sionna_root, 'scene_*'))
                    if os.path.isdir(os.path.join(sd, 'radio'))]
             sds.sort(key=lambda p: int(os.path.basename(p).split('_')[1]))  # 数值序
+            if exclude_scenes:
+                excl = {int(x) for x in exclude_scenes}
+                sds = [sd for sd in sds
+                       if int(os.path.basename(sd).split('_')[1]) not in excl]
             if max_scenes:
                 sds = sds[:max_scenes]
             for sd in sds:
@@ -131,7 +161,23 @@ class PCSceneCorpus:
         return out
 
     def scene_env_points(self, scene_idx):
-        "场景 env_pc：优先 xyz_fps（模型规模），缺 cache 时退化 xyz 的 FPS 由消费层处理。"
+        "场景 env_pc：优先 xyz_fps；若配置 env_mat_dir 则读材质感知点云。"
+        if self.env_mat_dir:
+            key = self.scenes[scene_idx]['key']
+            path = os.path.join(self.env_mat_dir, f'{key}.npz')
+            if not os.path.exists(path):
+                raise FileNotFoundError(f'材质点云缺失: {path}')
+            with np.load(path) as f:
+                pts = np.asarray(f['xyz_mat_fps'], dtype=np.float32)   # (2048,6)
+                if self.env_mat_mode == 'mat7':
+                    i_tx = np.asarray(f['i_tx'], dtype=np.float32)
+                    pts = np.concatenate([pts, i_tx[:, None]], axis=1)  # (2048,7)
+                elif self.env_mat_mode != 'mat6':
+                    raise ValueError(f'未知 env_mat_mode={self.env_mat_mode}')
+            if self._mat_norm is not None:
+                from csi_jepa.pointcloud import apply_mat_norm
+                pts = apply_mat_norm(pts, *self._mat_norm)
+            return pts
         p = self.scenes[scene_idx]['env_path']
         with np.load(p) as f:
             return f['xyz_fps'] if 'xyz_fps' in f.files else f['xyz']
@@ -201,6 +247,24 @@ class PCSceneCorpus:
                 else:
                     tr += [(si, t) for t in range(n)]
             note = f'leave-scenes-out: test={sorted(test_set)} (all snapshots)'
+        elif mode == 'scene':
+            # 场景级不重叠划分（loc_v3 报告 §5.11 建议：同场景 480 快照为同一连续
+            # 轨迹，按 scene id 划分防轨迹泄漏）。按数值 id 排序后前 train_frac
+            # 场景全快照入 train，其余场景全快照入 test。
+            def _sid(s):
+                tail = str(s['key']).split('_')[-1]
+                return int(tail) if tail.isdigit() else 0
+            order = sorted(range(len(self.scenes)),
+                           key=lambda i: _sid(self.scenes[i]))
+            n_tr = int(round(len(order) * train_frac))
+            tr_s = set(order[:n_tr])
+            for si, n in enumerate(lengths):
+                if si in tr_s:
+                    tr += [(si, t) for t in range(n)]
+                else:
+                    te += [(si, t) for t in range(n)]
+            note = (f'scene-disjoint: train {n_tr} scenes / test '
+                    f'{len(order) - n_tr} scenes (all snapshots, id-ordered)')
         else:
             raise ValueError(mode)
         return sorted(tr), sorted(te), note

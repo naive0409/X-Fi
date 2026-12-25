@@ -71,6 +71,7 @@ def build_from_run(run_dir, device, ckpt_name='last.pth'):
         cfg = yaml.safe_load(f)
     dc, mcg, hcg = cfg['data'], cfg['model'], cfg['har_csi']
     n_rx = int(dc.get('n_rx_used', 2))
+    env_source = dc.get('env_source', 'xyz')
     corpus = SionnaHarV2Corpus(
         task='har', seq_dir=dc.get('seq_dir'), win_dir=dc.get('win_dir'),
         env_dir=dc.get('env_dir'), train_frac=dc.get('train_frac', 0.85),
@@ -79,7 +80,8 @@ def build_from_run(run_dir, device, ckpt_name='last.pth'):
         input_repr=dc.get('input_repr', 'amp'),
         ant_mode=dc.get('ant_mode', 'all'), sc_mode=dc.get('sc_mode', 'full'),
         cache_dir=dc.get('cache_dir'), mat_dir=dc.get('mat_dir'),
-        n_rx_used=n_rx)
+        env_source=env_source, n_rx_used=n_rx,
+        env_mat_stats=dc.get('env_mat_stats'))
     _, te = corpus.splits()
     test_loader = DataLoader(V2WindowDataset(corpus, te),
                              batch_size=int(dc.get('batch_size', 64)),
@@ -101,7 +103,9 @@ def build_from_run(run_dir, device, ckpt_name='last.pth'):
         csi_channels=channels, csi_time_steps=int(hcg['time_steps']),
         csi_patch_c=patch_c, csi_patch_t=int(hcg['patch_t']),
         geo_dropout=float(mcg.get('geo_dropout', 0.0)),
-        pc_in_dim=3, use_cls=(head_pool == 'cls')).to(device)
+        pc_in_dim={'mat6': 6, 'mat8': 8}.get(env_source, 3),
+        use_cls=(head_pool == 'cls'),
+        scene_fusion=mcg.get('scene_fusion', 'concat')).to(device)
     head = ClsHead(int(mcg['dim']), corpus.n_classes, pool=head_pool).to(device)
     saved = torch.load(os.path.join(run_dir, ckpt_name), map_location=device)
     encoder.load_state_dict(saved['encoder_state'])

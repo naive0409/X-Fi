@@ -222,11 +222,21 @@ def main():
     corpus = PCSceneCorpus(rooms10_root=args.rooms10_root or dc.get('rooms10_root'),
                            sionna_root=args.sionna_root or dc.get('sionna_root'),
                            env_cache=dc.get('env_cache'), snr_tier=dc.get('snr_tier', 20),
-                           max_scenes=max_scenes)
+                           max_scenes=max_scenes,
+                           exclude_scenes=dc.get('exclude_scenes'),
+                           env_mat_dir=dc.get('env_mat_dir'),
+                           env_mat_mode=dc.get('env_mat_mode', 'mat6'),
+                           env_mat_stats=dc.get('env_mat_stats'))
     if max_scenes:
         print(f'max_scenes={max_scenes}（快速子集）')
+    if dc.get('env_mat_dir'):
+        print(f"env_mat_dir={dc.get('env_mat_dir')} mode={dc.get('env_mat_mode', 'mat6')}")
+    split_name = dc['split']
+    split_train_frac = (dc.get('scene_train_frac', 0.8) if split_name == 'scene'
+                        else dc.get('train_frac', 0.9))
     train_idx, test_idx, split_note = corpus.split(
-        dc['split'], test_scenes=args.test_scenes or dc.get('test_scenes'))
+        split_name, test_scenes=args.test_scenes or dc.get('test_scenes'),
+        train_frac=split_train_frac)
     print(f"split={dc['split']} ({split_note}): train {len(train_idx)} / test {len(test_idx)}")
 
     grid_hw = None
@@ -237,7 +247,13 @@ def main():
                        scene_mode=model_cfg.get('scene_mode', 'pc'),
                        n_scenarios=len(corpus.scenes),
                        n_patches=int(model_cfg.get('n_patches', 64)),
-                       geo_dropout=float(model_cfg.get('geo_dropout', 0.0))).to(device)
+                       geo_dropout=float(model_cfg.get('geo_dropout', 0.0)),
+                       csi_channels=int(model_cfg.get('csi_channels', 2)),
+                       csi_time_steps=int(model_cfg.get('csi_time_steps', 256)),
+                       csi_patch_c=model_cfg.get('csi_patch_c'),
+                       csi_patch_t=int(model_cfg.get('csi_patch_t', 32)),
+                       pc_in_dim=int(model_cfg.get('pc_in_dim', 3)),
+                       scene_fusion=model_cfg.get('scene_fusion', 'concat')).to(device)
     if ckpt is not None:
         encoder.load_state_dict(ckpt['online_state'], strict=True)
         print('loaded pretrained encoder weights (strict=True)')
@@ -268,12 +284,15 @@ def main():
             ids = sorted(by_scene)
             step = max(1, len(ids) // 200)          # 至多 ~200 场景
             sel = ids[::step]
-            s1 = np.zeros(2, dtype=np.float64)
-            s2 = np.zeros(2, dtype=np.float64)
+            s1 = s2 = None
             n = 0
             for si in sel:
                 rows, _ = _csi_rows(corpus.scenes[si]['csi_path'], corpus.snr_tier)
-                x = rows[np.asarray(by_scene[si])]     # (N,2,256)
+                x = rows[np.asarray(by_scene[si])]     # (N,C,256)
+                if s1 is None:
+                    C = x.shape[1]
+                    s1 = np.zeros(C, dtype=np.float64)
+                    s2 = np.zeros(C, dtype=np.float64)
                 s1 += x.sum(axis=(0, 2), dtype=np.float64)
                 s2 += (x.astype(np.float64) ** 2).sum(axis=(0, 2))
                 n += x.shape[0] * x.shape[2]
@@ -283,8 +302,8 @@ def main():
                   f'std={std.round(4)}')
             if cache:
                 np.savez(cache, mean=mean, std=std)
-        m_t = torch.as_tensor(mean).view(1, 2, 1).to(device)
-        s_t = torch.as_tensor(std).view(1, 2, 1).to(device)
+        m_t = torch.as_tensor(mean).reshape(1, -1, 1).to(device)
+        s_t = torch.as_tensor(std).reshape(1, -1, 1).to(device)
         encoder.tokenizer.set_input_stats(m_t, s_t)
 
     n_workers = int(dc.get('num_workers', 4))

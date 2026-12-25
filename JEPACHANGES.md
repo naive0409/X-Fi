@@ -350,3 +350,28 @@ PROJECT_LOG §12.4（预注册）。
 **D93 结果（PROJECT_LOG §13.23，2026-12-24）**：`LOC_fast_pc` **1.189m / 0.969m / %<1m 52.1%**（与旧全量 PC_ft_sionna 1.191 几乎一致）；`LOC_fast_onehot` 1.284m / 1.065m / 45.8%；`LOC_fast_none` 4.092m / 4.014m / 3.4%（train loss 停滞→全局均值；MLP 原始 CSI 亦 4.1m → 无场景身份时跨 1000 房间不可定位）。pc vs none −70.9% mean error；**pc vs onehot −0.094m (−7.3%)，667/1000 场景更好，scene-level 配对 t=11.6**；eval scene-perm 使 pc 1.189→5.04m（真实消费场景 token）。单 seed/子集待多种子复核；e80 raw 0.6806/0.6431（vs aligned 50ep 0.6798/0.6403，无增益）。
 
 **多种子支持**：`pc_csi_downstream_fp.py` 增 `--train-seed`（缺省 config seed；划分仍固定 config seed）；results.json 记 `seed`/`train_seed`/`max_scenes`。
+
+### 13o. loc_v3 定位接入（4-ant/80MHz）+ 材质点云导出 + HAR 机制仿照组（D94，2026-12-24）
+
+| 文件 | 内容 |
+|:--|:--|
+| `XRF55_HAR/csi_jepa/pc_data.py`（扩） | `_csi_rows` 支持 loc_v3 `(4,480,4,256)` → `(T,8,256)` ant-major re/im 行；`PCSceneCorpus` 增 `exclude_scenes`（剔 scene_29）、`env_mat_dir`/`env_mat_mode`（mat6=6D 材质 / mat7=+I_tx）；新增 `split='scene'` 场景级不重叠划分（loc_v3 报告 §5.11） |
+| `XRF55_HAR/pc_csi_downstream_fp.py`（扩） | 传 v3 CSI 几何（`csi_channels=8, csi_patch_c=2, csi_patch_t=32` → 32 CSI tokens）、`pc_in_dim`、`scene_fusion`；channel_std 支持任意通道数；`split` 传 `scene_train_frac` |
+| `XRF55_HAR/export_loc_v3_env_pc_mat.py`（新） | loc_v3 / HAR 材质点云导出（`--task loc_v3|har_v3`）：复刻 env_pc 采样+FPS 使点集**逐位对齐**，附 ITU P.2040@5.5GHz σ/ε/t，loc_v3 另存 i_tx/tx_xyz；输出 `data/loc_v3_env_pc_mat_5g/`（~1000）与 `data/har_env_pc_mat_5g_aligned/`（400） |
+| `XRF55_HAR/configs/loc_v3_eval_{pc,mat6,mat7}.yaml`（新） | loc_v3 三臂 config：scene split 800/200、batch 256、channel_std scene800 缓存、v3 CSI 几何、pc_in_dim 3/6/7 |
+| `XRF55_HAR/csi_jepa/pointcloud.py`（扩） | `PCSIJEPA` 增 `scene_fusion ∈ {concat,film,cross}`（D94 机制仿照；RNG 隔离建参 → 同 seed 与 concat 共享权重/head 相等；film 场景池化 FiLM 调制 CSI tokens；cross CSI tokens cross-attn 读 scene tokens） |
+| `XRF55_HAR/csi_jepa/sionna_har_v2_data.py` + `sionna_har_v2_downstream.py`（扩） | `env_source` 增 `mat6`（6D 材质）、config `data.env_source` 可配、`pc_in_dim` 3/6/8、stats 缓存 `_mat6` 后缀 |
+| `XRF55_HAR/configs/sionna_har_v3_raw_rx7_recipe_aug_{mat6,mat8,film,cross}.yaml`（新） | HAR raw 主口径机制组 C1（材质点云 aligned）与 C2（film/cross 融合）配置 |
+
+冒烟/单测：loc_v3 pc/mat6/mat7（20 场景 batch128）通过；PCSIJEPA concat/film/cross 初始化对齐与 forward、mat6/mat7 点云前向（pc_in_dim 6/7）通过；材质导出后台进行中，loc_v3 scene800 stats 后台生成中。设计/判定见 PROJECT_LOG §13.24。
+
+**D94b 修复（2026-12-24，人工质询）**：
+- `csi_jepa/pointcloud.py`：`build_scene_patches` 把 `patches[..., :3]` 按 bbox 归一化到 [−1,1]（修复 `patches` 米制绝对坐标与 `center_norm` 错配）；新增 `apply_mat_norm`（σ→log10，cols[3:] 训练集 z-score + clip ±4）；`csi_jepa/fm_baseline.py` 手写 patch xyz 同步归一化。
+- `csi_jepa/pc_data.py` + `sionna_har_v2_data.py`：`PCSceneCorpus`/`SionnaHarV2Corpus` 增 `env_mat_stats` 并在 `scene_env_points` 应用；`pc_csi_downstream_fp.py`/`sionna_har_v2_downstream.py`/`eval_v3_ckpt.py` 透传；loc mat6/mat7 与 HAR mat6/mat8 config 增 `env_mat_stats`。
+- 新缓存：`data/loc_v3_env_pc_mat_stats.npz`、`data/har_env_pc_mat_stats.npz`（训练集统计）。修复后 loc pc/mat7、HAR mat6 冒烟通过；旧含 scene-token ckpt/结果均为 pre-fix 不可混比，HAR 机制组需重跑 post-fix concat 基线。
+
+**D94 loc_v3 五臂结果（PROJECT_LOG §13.24，2026-12-24）**：`LOCv3_none` 3.990m / `LOCv3_pc` 4.315m / `LOCv3_onehot` 4.051m / `LOCv3_mat6` 4.408m / **`LOCv3_mat7` 3.014m（median 2.599，%<1m 13.7%）**——mat7 vs none −24.4% mean error（配对 −0.976±0.109m，t=−9.0，72% 场景更好）；pc/mat6 train loss ~0.02 记忆训练场景但未见场景失效；mat6→mat7 唯一差异 I_tx 列 → Tx 坐标/辐射是泛化关键。eval scene-perm 3.014→3.729m（消费环境内容）。
+
+**D94c 补（见 PROJECT_LOG §13.24 末）**：新增 `configs/loc_v3_eval_interp_{pc,mat6,mat7}.yaml`（seen-scene held-out-sample，per-scene interp 90/10；train 431,568 / test 47,952；stats 用 `loc_v3_stats_8x256_s1000.npz`）；`pc_csi_downstream_fp.py` 修复 `train_frac` 按 split 类型分流（scene 用 scene_train_frac，interp 用 train_frac default 0.9）；冒烟通过。
+
+**D94c + mat7 seed2 结果（PROJECT_LOG §13.24，2026-12-25）**：interp seen-scene：none 4.089m / pc **0.627** / onehot 0.761 / mat6 0.634 / **mat7 0.589m（med 0.377，%<1m 86.4%）**——pc−none −3.462m（98.2% scenes）；pc−onehot −0.134m（t=9.8）；mat7−pc −0.038m（t=−6.2）；mat7−onehot −0.172m。scene-split mat7 seed2 2.978m / med 2.506 / %<1m 17.5% vs seed1 3.014/2.599/13.7%（差 −0.036±0.079m ns；corr 0.79）→ 未见场景增益双 seed 稳定。

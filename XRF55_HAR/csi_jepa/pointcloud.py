@@ -28,6 +28,25 @@ from torch import nn
 from csi_jepa.model import CSITokenizer
 from jepa_modules import PreLNBlock
 
+def apply_mat_norm(pts, mean, std):
+    """材质/辐射附加列标准化（D94b）：col3 σ 先取 log10（消 metal σ=1e7
+    量纲爆炸），随后 cols[3:] 按训练集逐列 mean/std 做 z-score。
+    pts: (N,D≥3) [x,y,z,σ,ε,t,(I_tx),(I_rx)]；mean/std 长度 = D-3，与 cols[3:]
+    对齐（loc_v3 mat7 第 4 列=i_tx；HAR mat8 第 4/5 列=I_tx/I_rx）。"""
+    pts = np.asarray(pts, dtype=np.float32).copy()
+    if pts.shape[1] <= 3:
+        return pts
+    pts[:, 3] = np.log10(np.maximum(pts[:, 3], 1e-12))
+    m = np.asarray(mean, dtype=np.float32)
+    s = np.maximum(np.asarray(std, dtype=np.float32), 1e-6)
+    k = pts.shape[1] - 3
+    assert len(m) >= k and len(s) >= k, (pts.shape, m.shape, s.shape)
+    pts[:, 3:] = (pts[:, 3:] - m[:k]) / s[:k]
+    # metal σ=1e7 经 log10 后仍可能 ~10σ（罕见点）：截断到 ±4 防梯度主导
+    pts[:, 3:] = np.clip(pts[:, 3:], -4.0, 4.0)
+    return pts
+
+
 # ---------------------------------------------------------------- patch 预计算
 def build_scene_patches(xyz, n_patches=64, patch_size=32, seed=3407):
     """(N,D≥3) 点云 -> dict(centers (K,3), patches (K,S,D), center_norm (K,3))。
@@ -36,7 +55,11 @@ def build_scene_patches(xyz, n_patches=64, patch_size=32, seed=3407):
     按 bbox 归一化到 [-1,1]（跨场景共享同一编码空间）。numpy 预计算、
     场景级缓存（点云是静态量，与 DLocRasterBuilder 同模式）。
     D=3 为 xyz（原协议）；D>3 时附加列（如材质 σ/ε/t、辐射强度）随 patch 内容
-    携带，bbox/距离/center_norm 仍只按 xyz 列计算（位置语义不变）。"""
+    携带，bbox/距离/center_norm 仍只按 xyz 列计算（位置语义不变）。
+    **D94b 修正**：patches 的 xyz 列也按 bbox 归一化到 [-1,1]（与 center_norm
+    同一坐标系）——此前 patches 为米制绝对坐标而 PointPatchTokenizer 减的是
+    center_norm（[-1,1]），相对坐标错配（均值差 ~4m）；附加列保持调用方已
+    标准化的特征（见 apply_mat_norm）。"""
     xyz = np.asarray(xyz, dtype=np.float64)
     assert xyz.ndim == 2 and xyz.shape[1] >= 3, xyz.shape
     geo = xyz[:, :3]                                   # 位置语义列
@@ -58,8 +81,9 @@ def build_scene_patches(xyz, n_patches=64, patch_size=32, seed=3407):
     # kNN 分组：每中心取 patch_size 近邻（含中心自身；点数 < patch_size 时循环补）
     d2 = ((geo[None, :, :] - centers[:, None, :]) ** 2).sum(-1)     # (K, N)
     idx = np.argsort(d2, axis=1)[:, :patch_size]
-    patches = xyz[idx]                                              # (K, S, D)
-    center_norm = (2.0 * (centers - lo) / span - 1.0)               # [-1,1]^3
+    patches = xyz[idx].copy()                                       # (K, S, D)
+    patches[:, :, :3] = 2.0 * (patches[:, :, :3] - lo) / span - 1.0  # xyz 归一 [-1,1]
+    center_norm = 2.0 * (centers - lo) / span - 1.0                 # [-1,1]^3
     return {'centers': centers.astype(np.float32),
             'patches': patches.astype(np.float32),
             'center_norm': center_norm.astype(np.float32)}
@@ -97,9 +121,9 @@ class PointPatchTokenizer(nn.Module):
         self.norm_out = nn.LayerNorm(dim)
 
     def forward(self, patches, center_norm):
-        # patches (B,K,S,D) 绝对坐标；center_norm (B,K,3) 已归一化。
-        # 局部坐标 = xyz 列减中心；D>3 附加列（材质/辐射强度）直通——
-        # 位置语义只在 xyz 上
+        # patches (B,K,S,D)：xyz 列已与 center_norm 同系归一化到 [-1,1]（D94b
+        # 修正；build_scene_patches 负责）；D>3 附加列（已标准化材质/辐射）直通。
+        # 局部坐标 = xyz 列减中心；位置语义只在 xyz 上
         if patches.shape[-1] > 3:
             rel = torch.cat([patches[..., :3] - center_norm.unsqueeze(2),
                              patches[..., 3:]], dim=-1)
@@ -180,16 +204,24 @@ class PCSIJEPA(nn.Module):
     def __init__(self, dim=256, depth=8, num_heads=4, ffn_dim=1024, dropout=0.0,
                  scene_mode='pc', n_scenarios=8, n_patches=64, csi_channels=2,
                  csi_time_steps=256, csi_patch_c=None, csi_patch_t=32,
-                 geo_dropout=0.0, pc_in_dim=3, use_cls=False):
+                 geo_dropout=0.0, pc_in_dim=3, use_cls=False,
+                 scene_fusion='concat'):
         """csi_patch_c/patch_t：CSI token 化 patch（缺省 = 全通道 × 32 → sionna
         grid (1,8)；room638 HAR：channels=90/time=1600/patch(30,100) → grid
         (3,16)=48 token，每 token = 一条 RX × 100 包（~0.22s））。pc_in_dim：
-        点云 patch 特征维度（3=xyz 原协议；8=ChannelFM-GT 式 xyz+材质+辐射强度）。
+        点云 patch 特征维度（3=xyz 原协议；6/7/8=ChannelFM-GT 式材质点云）。
         use_cls：在 token 序列最前追加一个可学习 [CLS] token（下游 α-2 读出实验；
-        预训默认关闭，旧 ckpt 无此参数 → strict=False 时随机初始化）。"""
+        预训默认关闭，旧 ckpt 无此参数 → strict=False 时随机初始化）。
+        scene_fusion：场景条件化融合方式（D94 机制仿照实验）：
+          concat = 原协议 [scene; csi] 同序列；
+          film   = 场景池化向量 -> (γ,β) 调制 CSI token（只变换序列，不占用 token 槽）；
+          cross  = CSI token 编码后 cross-attention 读取 scene tokens（ChannelFM-GT
+                   式分模态编码 + 跨模态融合的轻量版）。"""
         super().__init__()
         assert scene_mode in ('pc', 'onehot', 'none')
+        assert scene_fusion in ('concat', 'film', 'cross')
         self.scene_mode = scene_mode
+        self.scene_fusion = scene_fusion
         patch_c = csi_patch_c if csi_patch_c is not None else csi_channels
         self.tokenizer = CSITokenizer(csi_channels, csi_time_steps,
                                       patch_c=patch_c, patch_t=csi_patch_t, dim=dim,
@@ -220,6 +252,23 @@ class PCSIJEPA(nn.Module):
         if self.use_cls:                                  # α-2 读出实验：[CLS] token
             self.cls_token = nn.Parameter(torch.zeros(1, 1, dim))
             nn.init.trunc_normal_(self.cls_token, std=0.02)
+        # 融合模块建参同样隔离 RNG → 同 seed 下 concat/film/cross 共享模块与
+        # 下游 head 初始化逐位一致（fusion 是唯一变量）。
+        self.film = None
+        self.cross_attn = None
+        self.cross_norm = None
+        if scene_mode != 'none' and scene_fusion != 'concat':
+            _fs = torch.get_rng_state()
+            if scene_fusion == 'film':
+                self.film = nn.Sequential(
+                    nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, 2 * dim))
+                nn.init.zeros_(self.film[-1].weight)       # 初始恒等调制
+                nn.init.zeros_(self.film[-1].bias)
+            elif scene_fusion == 'cross':
+                self.cross_norm = nn.LayerNorm(dim)
+                self.cross_attn = nn.MultiheadAttention(
+                    dim, num_heads, dropout=dropout, batch_first=True)
+            torch.set_rng_state(_fs)
         self.n_patches = n_patches
         self.n_scene_tokens = 0 if scene_mode == 'none' else n_patches
         self.csi_grid = (csi_channels // patch_c, csi_time_steps // csi_patch_t)
@@ -254,11 +303,22 @@ class PCSIJEPA(nn.Module):
             s = self.scene(center_norm, scenario_id)
         else:
             s = None
-        x = torch.cat([s, c], dim=1) if s is not None else c
+        if s is not None and self.scene_fusion == 'film':
+            gamma, beta = self.film(s.mean(dim=1)).chunk(2, dim=-1)
+            x = c * (1.0 + gamma.unsqueeze(1)) + beta.unsqueeze(1)
+        elif s is not None and self.scene_fusion == 'concat':
+            x = torch.cat([s, c], dim=1)
+        else:
+            x = c
         if self.use_cls:                                  # [CLS] 置于序列最前
             x = torch.cat([self.cls_token.expand(x.size(0), -1, -1), x], dim=1)
         for blk in self.blocks:
             x = blk(x)
+        if s is not None and self.scene_fusion == 'cross':
+            q = x
+            attn, _ = self.cross_attn(self.cross_norm(q), s, s,
+                                      need_weights=False)
+            x = q + attn
         return self.norm_out(x)
 
 

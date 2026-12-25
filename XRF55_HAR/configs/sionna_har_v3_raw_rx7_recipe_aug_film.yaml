@@ -1,0 +1,60 @@
+seed: 3407
+data:
+  seq_dir: ../sionna_har_dataset_v3/productions
+  win_dir: ../sionna_har_dataset_v3/windows
+  env_dir: ../data/har_env_pc
+  train_frac: 0.85
+  batch_size: 64
+  num_workers: 12
+  pc_balanced: false
+  stats_subsample: 2000
+  cache_dir: ../sionna_har_dataset_v3/rx07_cache
+  n_rx_used: 7
+  mat_dir: ../data/har_env_pc_mat_5g
+  delta_baseline: false
+  ant_mode: all
+  sc_mode: full
+  augment:
+    time_roll: 10
+    sub_shift: 0.5
+    gain_db: 1.0
+    awgn_snr:
+    - 20
+    - 40
+    freq_mask: 2
+    freq_mask_width: 16
+    time_mask: 1
+    time_mask_width: 15
+model:
+  dim: 256
+  depth: 8
+  num_heads: 4
+  ffn_dim: 1024
+  dropout: 0.1
+  scene_mode: pc
+  n_patches: 64
+  patch_size: 32
+  geo_dropout: 0.0
+  scene_fusion: film
+har_csi:
+  channels: 256
+  time_steps: 300
+  grid_c: 28
+  patch_t: 30
+probe:
+  lr: 0.001
+  weight_decay: 0.01
+  epochs: 20
+finetune:
+  head_lr: 0.001
+  backbone_lr: 0.001
+  weight_decay: 0.05
+  epochs: 50
+  lr_schedule: cosine
+  warmup_epochs: 3
+  grad_clip: 1.0
+  label_smoothing: 0.1
+log:
+  save_dir: ./har_eval_results
+_variant: v3 HAR RAW main + scene_fusion=film (ChannelFM-GT-style cross-modal conditioning
+  experiment; concat baseline = raw aligned 0.680/0.640).

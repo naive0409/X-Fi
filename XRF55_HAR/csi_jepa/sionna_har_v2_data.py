@@ -81,11 +81,11 @@ class SionnaHarV2Corpus:
                  awgn_snr_db=None, pplid_base=False, baseline_source='rt',
                  env_source='xyz', link_geom=False, input_repr='amp',
                  ant_mode='all', sc_mode='full', cache_dir=None, mat_dir=None,
-                 n_rx_used=2):
+                 n_rx_used=2, env_mat_stats=None):
         assert task in TASKS, task
         assert input_mode in ('raw', 'dev', 'detrend'), input_mode
         assert baseline_source in ('rt', 'fm'), baseline_source
-        assert env_source in ('xyz', 'mat8'), env_source
+        assert env_source in ('xyz', 'mat6', 'mat8'), env_source
         assert input_repr in ('amp', 'reim'), input_repr
         assert ant_mode in ('all', 'ant0'), ant_mode
         assert sc_mode in ('full', 'mid128'), sc_mode
@@ -99,6 +99,11 @@ class SionnaHarV2Corpus:
         assert 1 <= self.n_rx_used <= 7, n_rx_used
         self.cache_dir = cache_dir                   # v3 未压缩 .npy 缓存（rx01/rx07；mmap 读）
         self.mat_dir = mat_dir
+        self._mat_norm = None
+        if env_mat_stats:
+            with np.load(env_mat_stats) as f:
+                self._mat_norm = (f['mean'].astype(np.float32),
+                                  f['std'].astype(np.float32))
         self.fm_pred_dir = os.path.join(REPO, '..', 'data', 'fm_baseline_pred')
         self.room_holdout = int(room_holdout)        # >0 = 留房划分（未见房间泛化口径）
         self.pplid_base = bool(pplid_base)           # PI 基座级标签（合并 d0/d1 抽样；剔除近重复基座）
@@ -254,24 +259,37 @@ class SionnaHarV2Corpus:
         return c * 2 if self.input_repr == 'reim' else c
 
     def scene_env_points(self, scene_idx):
-        "场景点云：xyz=房间 3D（xyz_fps 优先）；mat8=8D 材质辐射点云（D86 追加组）。"
+        "场景点云：xyz=房间 3D；mat6=6D 材质点云；mat8=8D 材质辐射点云（列已标准化）。"
         sc = self.scenes[scene_idx]
-        if self.env_source == 'mat8':
+        pts = None
+        if self.env_source == 'mat6':
+            room = int(str(sc['key']).split('_')[1])
+            mat_dir = self.mat_dir or os.path.join(REPO, '..', 'data',
+                                                   'har_env_pc_mat_5g')
+            path = os.path.join(mat_dir, f'scene_{room}.npz')
+            with np.load(path) as f:
+                pts = np.asarray(f['xyz_mat_fps'], dtype=np.float32)  # (2048,6)
+        elif self.env_source == 'mat8':
             room, layout = sc['room'], sc['layout']
             mat_dir = self.mat_dir or os.path.join(REPO, '..', 'data',
                                                    'har_env_pc_mat')
             path = os.path.join(mat_dir, f'scene_{room}.npz')
             with np.load(path) as f:
-                pts = np.asarray(f['xyz_mat_fps'], dtype=np.float32)   # (2048,6)
+                pts6 = np.asarray(f['xyz_mat_fps'], dtype=np.float32)   # (2048,6)
             b = self._fm_geometry(room, layout)                        # tx (3,), rx (7,3)
             # ChannelFM-GT 式辐射强度（Eq.2 逐点形式）：水平距收发节点 ≤R_h 处取节点高度
             R_H, z_tx, z_rx = 5.0, float(b['tx'][2]), float(b['rx'][0][2])
-            i_tx = np.where(np.hypot(pts[:, 0] - b['tx'][0],
-                                     pts[:, 1] - b['tx'][1]) <= R_H, z_tx, 0.0)
-            i_rx = np.where(np.hypot(pts[:, 0] - b['rx'][0][0],
-                                     pts[:, 1] - b['rx'][0][1]) <= R_H, z_rx, 0.0)
-            return np.concatenate([pts, i_tx[:, None], i_rx[:, None]],
-                                  axis=1).astype(np.float32)           # (2048,8)
+            i_tx = np.where(np.hypot(pts6[:, 0] - b['tx'][0],
+                                     pts6[:, 1] - b['tx'][1]) <= R_H, z_tx, 0.0)
+            i_rx = np.where(np.hypot(pts6[:, 0] - b['rx'][0][0],
+                                     pts6[:, 1] - b['rx'][0][1]) <= R_H, z_rx, 0.0)
+            pts = np.concatenate([pts6, i_tx[:, None], i_rx[:, None]],
+                                 axis=1).astype(np.float32)           # (2048,8)
+        if pts is not None:
+            if self._mat_norm is not None:
+                from csi_jepa.pointcloud import apply_mat_norm
+                pts = apply_mat_norm(pts, *self._mat_norm)
+            return pts
         path = os.path.join(self.env_dir, sc['key'] + '.npz')
         with np.load(path) as f:
             return np.asarray(f['xyz_fps'] if 'xyz_fps' in f.files else f['xyz'],

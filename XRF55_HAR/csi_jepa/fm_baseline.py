@@ -98,6 +98,7 @@ class FmBaselineCorpus:
         d2 = ((geo[None] - centers[:, None]) ** 2).sum(-1)
         idxp = np.argsort(d2, axis=1)[:, :32]
         patches = pts[idxp].astype(np.float32)               # (64,32,6)
+        patches[:, :, :3] = (2.0 * (patches[:, :, :3] - lo2) / span2 - 1.0)  # D94b
         center_norm = (2.0 * (centers - lo2) / span2 - 1.0).astype(np.float32)
         nrm = lambda c: (2.0 * (np.asarray(c, dtype=np.float64) - lo) / span
                          - 1.0).astype(np.float32).clip(-3, 3)

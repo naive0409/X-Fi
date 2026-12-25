@@ -2177,3 +2177,63 @@ CUDA_VISIBLE_DEVICES=1 $C --task har    --method har_scratch --scene-mode none -
 - **none 不是优化 bug，是任务结构**：none train loss epoch1 2.148→epoch20 2.058 停滞（预测近似全局均值，pred std 0.48/0.25 vs 标签 std 2.99/3.94）；诊断（200 场景 3ep 仍 4.11m；MLP 回归原始 CSI 512 维 20ep 亦 train 3.85m/test 4.12m）→ 单快照 CSI（7.68MHz/SNR20）在 1000 房间上无场景信息时无法定位绝对 XY；场景条件是定位可学的前提。
 - **判读与缺口**：在定位任务上"引入环境信息"是有增益的（相对 none 巨大；相对 id+粗位置 pc 仍有 ~7% 误差降幅）——与 HAR 上的零增益形成对照，符合导师"到环境信息论文的任务上试"的动机。**缺口**：单 seed；1000 场景子集；interp 划分（训练/测试同场景轨迹连续块）；旧全量 mirror 配方曾得 onehot 1.136 < pc 1.191（与本次 pc<onehot 相反），说明 ~0.1m 级别的 pc−onehot 差异需要多种子/全量复核；pc 的增益幅度也可能部分来自场景几何/布局对每房间轨迹坐标映射的提示（但 perm 探针表明它确实读场景 token）。若时间允许：补多种子（如 `--train-seed`）或全量 2500 + 当前配方复核 pc vs onehot；及 loso 留出场景（onehot 结构性失效、pc 可用几何）作进一步区分。
 - **补充旁证（同日）**：`V3HAR_raw_rx7_recipe_aug_e80` 0.6806 / 0.6431 vs aligned 50ep 0.6798 / 0.6403 → +0.1 / +0.3pp；raw 主口径 50→80ep 无实质提升（收敛/平台）。
+
+### 13.24 loc_v3 定位（普通/材质点云）+ ChannelFM-GT 机制纠偏 + HAR 机制仿照实验组（D94，2026-12-24）
+
+**触发**：生成机交付 `sionna_loc_dataset_v3`（1000 场景 × 480 快照，5.5GHz / 80MHz / 256SC / UE 4 元 ULA / chver=5 / 空室无人体；18GB，已同步 `/mnt`）。人工要求：① 在 loc_v3 上试点云（含 ChannelFM-GT 式丰富材质点云）是否有效；② 反思此前对 ChannelFM-GT 等 SOTA 的仿照/复现程度是否不够，在**当前 HAR 感知模型**基础上加"别的组"机制实验；**中心仍是感知任务而非定位任务**。
+
+**ChannelFM-GT 论文核对（关键纠偏，arXiv 2612.12853 原文 Eqs.1–4）**：
+- 富环境输入是 **6D 材质感知点云** $\tilde p_i=(x,y,z,\sigma,\epsilon,t)$（σ/ε/t 为材料电磁参数），**不是 8D 点云**；
+- 另有**独立坐标辐射图** $G_2=[G_{TX};G_{RX}]\in\mathbb R^{2\times L_c\times L_r}$：把 Tx/Rx 平面位置落到 2D 网格，在半径 $R_n$ 圆内填节点高度 $z_p$、其余为 0，由**独立坐标图编码器 + cross-modal Transformer 融合**处理；
+- 我们此前的 `mat8` 是把材质 6D 点云和 I_tx/I_rx 两个指示列硬拼为 8D 点列，**没有实现坐标辐射图编码器，也没实现跨模态融合**（仍是单 transformer 同序 token concat）→ 人工"仿照深度不够"的怀疑在机制层面成立（这是后续 HAR 组实验的动机）。
+- 对**定位**任务：Rx（UE）坐标=回归标签，$G_{RX}$/I_rx 不可作为输入（否则泄漏）；loc_v3 的 rich pc 做 **mat6 = 6D 材质点云**，及 **mat7 = mat6 + I_tx**（Tx 坐标由 run.json 已知）；不再伪称 8D（若要 8D 张量只能给 I_rx 置零，信息=mat7）。
+
+**loc_v3 数据接入与设计**：
+- 沿用 `pc_data.py`/`pc_csi_downstream_fp.py`，改动：`_csi_rows` 读 v3 `estimated_csi (4,480,4,256)` → rows `(T,8,256)` ant-major `[a0re,a0im,...]`；配置 `csi_channels=8, csi_patch_c=2, csi_patch_t=32` → grid (4,8)=**32 CSI tokens**（+64 场景 tokens）；`PCSceneCorpus` 增 `exclude_scenes`（剔除全零径 scene_29）、`env_mat_dir/env_mat_mode`（mat6/mat7）；新增 `split='scene'` **场景级不重叠划分**（遵循 loc_v3 报告 §5.11：同场景 480 快照为连续轨迹，按 scene id 划分防泄漏）。loc_v3 三臂 config 用 800/200 scene split（训练 scene 0–799 除 29 =799 场景 383,520 快照 / 测试 scene 800–999 =200 场景 96,000 快照），SNR20 estimated_csi，当前配方（dropout 0.1 / lr1e-3 / cosine+warmup2 / wd0.05 / clip1 / 20ep，batch 256 以适配共享 GPU 显存）；channel_std 缓存 `data/loc_v3_stats_8x256_scene800.npz`。
+- 材质点云：新 `export_loc_v3_env_pc_mat.py`（复用 sionna_gen 全局面积加权采样 + FPS 逻辑，**附加材质但点集与 env_pc.npz xyz_fps 逐位对齐**，验证 scene_0/1 全等；ITU P.2040 @5.5GHz σ/ε；t=0.1m；不含房顶）→ `data/loc_v3_env_pc_mat_5g/scene_<id>.npz` `{xyz_mat_fps (2048,6), i_tx (2048,), tx_xyz}`；后台导出中（~400+/1000）。
+- 配置：`configs/loc_v3_eval_{pc,mat6,mat7}.yaml`；冒烟 pc/mat6/mat7 通过（batch128 on GPU1，产物已清；batch256 配置因共享卡显存）。**臂**：`LOCv3_none`（config pc + `--scene-mode none`）/ `LOCv3_pc` / `LOCv3_mat6` / `LOCv3_mat7` / 可选 `LOCv3_onehot`（config pc + `--scene-mode onehot`；**scene split 下 test scenes 未见于 train，onehot 结构性失效，是反查表对照**）。注意：旧 `LOC_fast_*` 是 interp 同场景轨迹划分（D93），loc_v3 主口径改为 scene-disjoint，不可直接跨数据集比数。
+
+**HAR 感知机制仿照实验组（中心任务，raw 主口径 rx7 + recipe_aug；pc baseline aligned 0.680/0.640，旧非对齐 0.707 作参考）**：
+- **C1 · 忠实材质点云 + 对齐点集**：新 `data/har_env_pc_mat_5g_aligned/`（loc 导出器 `--task har_v3` 400 房间；修复旧 mat 导出含房顶/点集与 env_pc 不一致的混淆）；`sionna_har_v2_data.py` 增 `env_source='mat6'`（6D，room 级）/`mat8`（6D+I_tx+I_rx，布局级）；配置 `sionna_har_v3_raw_rx7_recipe_aug_{mat6,mat8}.yaml`（data.env_source + mat_dir aligned）。→ `V3HAR_raw_rx7_recipe_aug_mat6` / `_mat8`，检验 ChannelFM-GT 式材质信息在感知任务上的净效应。
+- **C2 · 跨模态融合机制（ChannelFM-GT cross-modal 轻量仿照）**：`PCSIJEPA` 增 `scene_fusion ∈ {concat, film, cross}`：`film`=场景池化→(γ,β) 调制 CSI tokens；`cross`=CSI tokens 经 blocks 后 cross-attention 读取 scene tokens（分模态编码+跨模态融合）；融合模块初始化同样 RNG 隔离（同 seed 下 concat/film/cross 共享 blocks/head 权重 equal 已单测；forward 344/280/280 tokens 正常）。配置 `..._film.yaml`/`..._cross.yaml`。动机：raw pc ckpt 的 eval scene-perm 无下降（模型在 concat 下几乎不读 scene tokens）→ 融合瓶颈假说；若 film/cross 出现增益且 perm 下降，则"复现不够"在融合层面获证。→ `V3HAR_raw_rx7_recipe_aug_film` / `_cross`。
+- **C3 · 坐标辐射图编码器（下一步实现，忠实 Eq.1–2）**：从 baselines 的 tx (3,)/rx (7,3) 按房间 bbox 生成 2D 坐标辐射图（TX + 7 RX 多通道或 2 通道），独立 CNN 编码为 tokens 经 cross-attention 融合；HAR 有 Tx/Rx 坐标可完整复现，loc_v3 只能 Tx 单通道。
+- **C4 · WiFo-M² ContraSoM 式场景↔CSI 对齐（待排）**：预训练/训练侧加 scene-CSI 对比对齐辅助损失（或 frozen encoder + adapter）；**C5 · WWM MMoE 专家路由融合（备选）**；JEPA-MSAC 的时序块掩码已在 v3 预训（rect_c=2,rect_t=3 + link_dropout 0.3）实现。
+- 当前 GPU 被他人作业占满（3 卡 97–100%），冒烟借用共享卡完成；loc_v3 全量实验与 HAR 机制组待卡空后跑。
+
+**D94b 两个真问题核实与修复（2026-12-24，人工质询后）**：
+1. **材质列量纲爆炸（确认）**：loc_v3 train 799 场景中 **229 场景含 metal**（σ=1e7）；HAR aligned 400 间中 **131 间含 metal**；`PointPatchTokenizer` 直接把 `patches[...,3:]` 原始值送 `nn.Linear` → 1e7 主导激活/梯度。修复：`csi_jepa/pointcloud.py` 新增 `apply_mat_norm(pts, mean, std)`——col3 σ 先 `log10(max(σ,1e-12))`，cols[3:] 按**训练集**逐列 mean/std z-score 并截断 ±4（防金属极端值）；训练集统计缓存：`data/loc_v3_env_pc_mat_stats.npz`（loc_v3 train 799 场景×2048 点：logσ mean −1.188/std 0.620，ε 4.877/1.174，t 0.1/1，i_tx 0.616/0.963）与 `data/har_env_pc_mat_stats.npz`（HAR 400 房间材质 + 793 baseline 实例的 I_tx/I_rx：logσ −1.184/0.638，ε 4.884/1.177，t 0.1/1，I_tx 0.345/0.554，I_rx 0.277/0.516）。两语料 `PCSceneCorpus`/`SionnaHarV2Corpus` 增 `env_mat_stats` 并在 `scene_env_points` 统一应用；loc mat6/mat7 与 HAR mat6/mat8 配置已填 `data.env_mat_stats`。
+2. **PointPatchTokenizer 中心坐标错配（确认）**：`build_scene_patches` 的 patches xyz 是米制绝对坐标（scene_0 范围 −0.1~14.5m），而 `center_norm` 是 bbox 归一化 [−1,1]；`PointPatchTokenizer.forward` 做 `patches - center_norm` → 相对坐标错配（mean abs 4.68、std 3.98，而非局部小量）。修复：`build_scene_patches` 把 `patches[..., :3]` 用同一 bbox 归一化到 [−1,1]（附加列保持已标准化特征），`PointPatchTokenizer` 的 `norm_patches_xyz - center_norm` 成为正确局部坐标（修复后 rel std 0.24、absmax 1.28）；`csi_jepa/fm_baseline.py` 手写 patch 构造同步修复。
+- **影响与纪律**：两问题均为**全臂共有/影响所有点云输入**——此前所有含 scene token 的既有 ckpt/结果（HAR v3 scratch/ft/probe/raw/delta、LOC_fast、PC_pc_sionna/PC_v3har 等）是在旧（错误）相对坐标+原始材质尺度下训练/评测的，**不可与新代码结果直接混比**；旧结果仅作历史参考。新实验（loc_v3 全臂、HAR C1 材质/C2 film/cross 及重跑 concat pc 基线）统一用修复后代码从零训练；`eval_v3_ckpt` 对旧 ckpt 复评也会因输入处理变化而失配（仅用新 ckpt）。
+- 修复后冒烟：loc_v3 pc/mat7（scene split, 20 场景 batch128）与 HAR mat6（raw rx7 2 batch）通过、产物已清；loc_v3 mat6/mat7 配置与 HAR mat6/mat8 配置更新 `env_mat_stats`。因 HAR 旧基线（raw aligned 0.680/0.640、delta 0.800/0.778）属 pre-fix，C1/C2 比较需同时重跑 post-fix 的 concat xyz 基线（`V3HAR_raw_rx7_recipe_aug_aligned` 配置同 raw，重新跑一次即可）。
+
+**D94 loc_v3 五臂结果（2026-12-24，修复后代码；scene-disjoint 799/200，test 200 未见场景）**：
+
+| run | mean err (m) | median (m) | p75 (m) | %<1m | train loss 末 |
+|:--|:--|:--|:--|:--|:--|
+| `LOCv3_none` | 3.990 | 3.970 | 5.079 | 4.55% | 2.037（均值停滞） |
+| `LOCv3_pc` | 4.315 | 4.141 | 5.847 | 4.58% | 0.022（记忆 train 场景） |
+| `LOCv3_onehot` | 4.051 | 4.126 | 5.158 | 3.41% | 0.051 |
+| `LOCv3_mat6` | 4.408 | 4.144 | 5.753 | 3.00% | 0.024（记忆） |
+| `LOCv3_mat7` | **3.014** | **2.599** | 4.252 | **13.71%** | 0.023（记忆） |
+
+- **mat7 是首个未见场景定位上的明确正结果**：mean 3.014 vs none 3.990（**−24.4%**）、median 2.599 vs 3.970（−34.5%）、%<1m 13.7% vs 4.6%（+9.1pp）；逐场景配对 mat7−none = **−0.976 ± 0.109 m**（t=−9.0），**72.0% 场景更好**；vs pc −1.301m（75% 场景更好）。
+- **pc/mat6 在未见场景上失败且劣于 none**（4.315/4.408 vs 3.990）：train loss 0.022/0.024 说明场景 token 把 799 个训练场景完全记忆，换到 200 个未见场景后几何 token 失效；onehot 4.051 同样无泛化（未见 scene id 结构性失效）。
+- **mat6 vs mat7 唯一差别是 I_tx 列**（mat6=标准化 logσ/ε/t；mat7=+I_tx，Tx 坐标来自 run.json 已知，非 UE 标签）：mat6 4.408 → mat7 3.014（−1.39m）——**Tx 坐标/辐射信息是解锁未见场景泛化的关键**，与 ChannelFM-GT 的 coordinate radiation map 机制判断一致（我们此前删掉/忽略的正是 Tx 位置锚点）。
+- **反捷径探针（LOCv3_mat7 ckpt，eval 期 scene token 批内错配）**：base 3.014m → perm 3.729m（+0.715m；median 2.599→3.306；%<1m 13.7%→10.7%）→ 模型确实消费环境 token 内容（错配变差，但未坍塌到 none 水平，因 test 场景本就未见、perm 仍来自同分布未见场景）。
+- **缺口**：单 seed（所有臂同 seed 3407，初始化/数据序已对齐）；200 test 场景；mat7 的 I_tx 是点列形式（非 2D 坐标辐射图）；需第二 seed 复核，且 HAR 中心任务的 C3 坐标辐射图机制组优先级上调。
+
+**D94c 补：见过的场景、没见过的样本（2026-12-24，人工要求）**：现有 scene-split 五臂把训练场景的全部 480 快照都用于训练（train scenes 无 held-out 样本），无法评"同场景未见样本"；新增三份 `configs/loc_v3_eval_interp_{pc,mat6,mat7}.yaml`（`split: interp`：每场景轨迹前缀 432 快照 train / 尾部 48 快照 test；999 场景 → **431,568 train / 47,952 test**；`channel_stats_cache` 用 interp 口径 `loc_v3_stats_8x256_s1000.npz`；`pc_csi_downstream_fp.py` 的 `train_frac` 按 split 类型分流修正）。冒烟通过。该口径与旧 D93 `LOC_fast_*` 的 interp 协议一致，但必须如实标注为"同场景轨迹内插/外推"（报告 §5.11 指出的泄漏风险），不能与 scene-disjoint 结果混作未见场景泛化结论；此口径下 onehot 在 test 场景 id 上学过训练快照，是有效的 seen-scene 查表对照。
+
+**D94c + mat7 第二 seed 结果（2026-12-25，人工执行）**：
+
+| run（interp seen-scene / 47,952 test） | mean (m) | median | p75 | %<1m |
+|:--|:--|:--|:--|:--|
+| `LOCv3_interp_none` | 4.089 | 3.968 | 5.319 | 4.7% |
+| `LOCv3_interp_pc` | 0.627 | 0.418 | 0.721 | 85.5% |
+| `LOCv3_interp_onehot` | 0.761 | 0.517 | 0.902 | 78.8% |
+| `LOCv3_interp_mat6` | 0.634 | 0.417 | 0.725 | 85.1% |
+| `LOCv3_interp_mat7` | **0.589** | **0.377** | 0.680 | **86.4%** |
+
+- **同场景未见样本上 scene 条件化全部生效**：pc−none = **−3.462 m**（98.2% 场景更好，t=−56.4）；pc 显著优于 onehot：**pc−onehot = −0.134 m**（pc 在 67.7% 场景更好，t=9.8）→ 点云几何内容在见过场景上明确优于场景 id 查表；mat6≈pc（+0.007m，t=1.3 ns）；**mat7 再优于 pc：−0.038 m / −6.1% mean（median −9.8%，62.2% 场景更好，t=−6.2，95% CI [−0.050,−0.026]）**；mat7−onehot = −0.172m（76.7% 场景，t=−12.8）。
+- **未见场景（scene-split）mat7 第二 seed 复核**：`LOCv3_mat7_s2` = 2.978m / median 2.506 / %<1m 17.45% vs s1 3.014/2.599/13.71% → seed 差 −0.036±0.079m（t=−0.5，ns；per-scene corr 0.79）；两 seed 相对 none(3.990m) 均 **−0.98m / −24~25%**（s1 配对 t=−9.0，72% 场景更好）→ **未见场景增益稳定复现**。
+- **汇总判读**：① 见过场景/未见样本：环境条件化（pc/mat）相对 none 是压倒性增益（0.59–0.63 vs 4.09），且点云几何 > onehot，mat7 最佳；② 未见场景：普通 pc/mat6/onehot 无一泛化（train loss 0.02 记忆训练场景；4.05–4.41 劣于 none 3.99），**唯一泛化的是 mat7（材质+Tx 辐射）**；③ 因此"点云在定位上是否有效"取决于**是否含 Tx 坐标/辐射锚点**与**评估是否跨场景**：含 Tx 辐射的 mat7 同时赢在见过场景（小幅）和未见场景（大幅），这正对应 ChannelFM-GT 的 coordinate radiation map 机制；④ 单 seed 限制：mat7 scene-split 已双 seed 复现，interp 五臂仍单 seed（pc/onehot/mat6/mat7 同 seed 对齐）。

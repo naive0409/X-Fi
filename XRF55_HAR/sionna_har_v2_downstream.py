@@ -250,9 +250,11 @@ def main():
     parser.add_argument('--baseline-source', type=str, default='rt',
                         choices=['rt', 'fm'],
                         help='fm=代理模型预测基线（可部署 Δ，D86；需先训练代理并 dump）')
-    parser.add_argument('--env-source', type=str, default='xyz',
-                        choices=['xyz', 'mat8'],
-                        help='mat8=8D 材质辐射点云条件化（D86 追加组，布局感知）')
+    parser.add_argument('--env-source', type=str, default=None,
+                        choices=['xyz', 'mat6', 'mat8'],
+                        help='mat6=6D 材质点云（xyz+σ,ε,t；ChannelFM-GT Eq3-4）；'
+                             'mat8=6D+Tx/Rx 辐射列 8D 融合（D86 追加组，布局感知）；'
+                             '缺省取 config data.env_source / xyz')
     parser.add_argument('--link-geom', action='store_true',
                         help='D：tx/rx 坐标 9 维拼分类头（廉价几何探针）')
     parser.add_argument('--input-repr', type=str, default='amp',
@@ -316,6 +318,7 @@ def main():
     input_mode = args.input_mode or dc.get('input_mode', 'raw')
     snr_db = args.snr_db if args.snr_db is not None else dc.get('snr_db')
     n_rx = int(args.n_rx) if args.n_rx is not None else int(dc.get('n_rx_used', 2))
+    env_source = args.env_source or dc.get('env_source', 'xyz')
     corpus = SionnaHarV2Corpus(task=args.task, seq_dir=dc.get('seq_dir'),
                                win_dir=dc.get('win_dir'), env_dir=dc.get('env_dir'),
                                train_frac=dc.get('train_frac', 0.85),
@@ -326,14 +329,15 @@ def main():
                                input_mode=input_mode, awgn_snr_db=snr_db,
                                pplid_base=bool(args.pplid_base and args.task == 'pplid'),
                                baseline_source=args.baseline_source,
-                               env_source=args.env_source,
+                               env_source=env_source,
                                link_geom=args.link_geom,
                                input_repr=args.input_repr,
                                ant_mode=(args.ant_mode or dc.get('ant_mode', 'all')),
                                sc_mode=(args.sc_mode or dc.get('sc_mode', 'full')),
                                cache_dir=dc.get('cache_dir'),
                                mat_dir=dc.get('mat_dir'),
-                               n_rx_used=n_rx)
+                               n_rx_used=n_rx,
+                               env_mat_stats=dc.get('env_mat_stats'))
     input_repr = corpus.input_repr
     if input_repr == 'reim':
         print('input_repr=reim: 复数线性表示（rx-major [re|im]——相位信息完整携带；D87）')
@@ -435,8 +439,10 @@ def main():
                        csi_patch_c=int(hcg['patch_c']),
                        csi_patch_t=int(hcg['patch_t']),
                        geo_dropout=float(mcg.get('geo_dropout', 0.0)),
-                       pc_in_dim=(8 if args.env_source == 'mat8' else 3),
-                       use_cls=(head_pool == 'cls')).to(device)
+                       pc_in_dim=({'mat6': 6, 'mat8': 8}.get(
+                           env_source, 3)),
+                       use_cls=(head_pool == 'cls'),
+                       scene_fusion=mcg.get('scene_fusion', 'concat')).to(device)
     n_transfer = n_skip = 0
     if ckpt is not None:
         own = encoder.state_dict()
@@ -462,7 +468,7 @@ def main():
                              f'{"_detrend" if input_mode == "detrend" else ""}'
                              f'{"_room" if args.split == "room" else ""}'
                              f'{"_fm" if args.baseline_source == "fm" else ""}'
-                             f'{"_mat8" if args.env_source == "mat8" else ""}'
+                             f'{"_mat6" if env_source == "mat6" else "_mat8" if env_source == "mat8" else ""}'
                              f'{"_reim" if input_repr == "reim" else ""}'
                              + (f'_ant{corpus.n_ant_sel}_sc{corpus.n_sc_sel}'
                                 if (corpus.n_ant > 1 or corpus.n_sub > 128) else '')
@@ -631,7 +637,7 @@ def main():
                    'pc_balanced': bool(args.pc_balanced and args.task == 'pplcnt'),
                    'delta_baseline': delta_bl,
                    'baseline_source': args.baseline_source,
-                   'env_source': args.env_source,
+                   'env_source': env_source,
                    'link_geom': bool(args.link_geom),
                    'input_repr': input_repr,
                    'ant_mode': corpus.ant_mode, 'sc_mode': corpus.sc_mode,
