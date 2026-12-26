@@ -1,0 +1,39 @@
+seed: 3407
+data:
+  cache_dir: ../data/room515_cache
+  env_npz: ../data/room515_map/env_room515.npz
+  env_source: pc                # pc | pc_tx | pc_trx（--env-source 可覆盖）
+  train_frac: 0.85
+  batch_size: 64
+  num_workers: 4
+model:
+  dim: 256
+  depth: 8
+  num_heads: 4
+  ffn_dim: 1024
+  dropout: 0.1
+  scene_mode: pc
+  n_patches: 64
+  patch_size: 32
+  geo_dropout: 0.0
+har_csi:
+  channels: 128                 # 1 RX × 128 SC（2.4GHz/40MHz ESP32）
+  time_steps: 300               # 3s @ 100Hz 标称网格（burst 感知重采样）
+  patch_c: 16                   # 8 SC × (re? no — amp) → 16 SC/token → grid (8,3)=24 CSI tokens
+  patch_t: 100                  # 1s/token
+probe:
+  lr: 0.001
+  weight_decay: 0.01
+  epochs: 20
+finetune:
+  head_lr: 0.001
+  backbone_lr: 0.001
+  weight_decay: 0.05
+  epochs: 20
+  lr_schedule: cosine
+  warmup_epochs: 2
+  grad_clip: 1.0
+  label_smoothing: 0.0
+log:
+  save_dir: ./har_eval_results
+_variant: 'room515 real HAR (D96): ESP32 2.4GHz/40MHz/128SC, 5-class (BASE + 4 actions), burst-aware resample 3s@100Hz; env_source {pc,pc_tx,pc_trx} via CLI; matched loc/HAR95 recipe.'

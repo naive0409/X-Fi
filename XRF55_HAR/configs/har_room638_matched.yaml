@@ -1,0 +1,39 @@
+seed: 3407
+data:
+  cache_dir: ../data/room638_cache
+  train_frac: 0.85
+  batch_size: 64
+  num_workers: 4
+  env_source: pc
+model:
+  dim: 256
+  depth: 8
+  num_heads: 4
+  ffn_dim: 1024
+  dropout: 0.1
+  scene_mode: pc
+  n_patches: 64
+  patch_size: 32
+  geo_dropout: 0.0
+har_csi:
+  channels: 90
+  time_steps: 1600
+  patch_c: 30
+  patch_t: 100
+probe:
+  lr: 0.001
+  weight_decay: 0.01
+  epochs: 20
+finetune:
+  head_lr: 0.001
+  backbone_lr: 0.001
+  weight_decay: 0.05
+  epochs: 20
+  lr_schedule: cosine
+  warmup_epochs: 2
+  grad_clip: 1.0
+  label_smoothing: 0.0
+log:
+  save_dir: ./har_eval_results
+_variant: 'room638 matched to loc_v3/HAR95 recipe (D96): 20ep, lr1e-3, cosine+warmup2,
+  wd0.05, clip1, dropout0.1, no LS; env_source {pc,pc_tx,pc_trx} via CLI.'

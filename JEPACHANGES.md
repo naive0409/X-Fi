@@ -390,3 +390,24 @@ PROJECT_LOG §12.4（预注册）。
 `pc_tx`/`mat7` prod 冒烟通过；CPU 归一化/形状检查通过。七臂 × 两 split 命令见交付消息；条件差异与 inline 问题回答见 PROJECT_LOG §13.25。
 
 **D95 结果（PROJECT_LOG §13.25，2026-12-26）**：prod（seen-scene）：none 0.6585 → pc_tx 0.6778（+1.93pp）/ mat7 0.6728（+1.44）/ **mat8 0.6925（+3.41pp，macro +4.16pp，9/10 类胜）**；onehot 0.5378（−12.07pp）。room（unseen-scene）：none 0.6614 → pc_tx 0.6879（+2.65）/ mat7 0.6845（+2.32）/ mat8 0.6787（+1.73）。**Tx 辐射锚点是 HAR 条件化增益的关键因子**（pc_tx > mat6 ≈ pc；mat8 双锚最佳）；与定位机理同构；onehot 双向皆负。单 seed 待多 seed 复核。
+
+### 13q. 真实数据接入：room515 + room638 更新点云（D96，2026-12-26）
+
+| 文件 | 内容 |
+|:--|:--|
+| `XRF55_HAR/build_515_cache.py`（新） | ESP32 515 缓存：20 场次 npz + trials.csv → 单人 8 场次 5 类（BASE 无 cue 列 → 30s 中段切 3s 窗）；burst 感知重采样 T=300（3s@100Hz 名义；实测 89.3Hz 有效，burst 覆盖率 100%）；过滤 validity≠有效；产物 169 样本 `{空房间9, 4动作×40}` |
+| `XRF55_HAR/export_515_env_pc.py`（新） | `Map_room515/map.pcd`（68,089 点，真实扫描无材质）→ `data/room515_map/env_room515.npz`：xyz / xyz_itx / xyz_itx_irx + z-score 统计 + tx/rx（人工提供）|
+| `XRF55_HAR/export_638_env_pc.py`（新） | 638 map.pcd 人工更新后从新 map_cleaned.pcd（24,661 点）重生成 `env_room638.npz`（旧 25,183 点过期已备份 `env_room638_old25183.npz`）；同 515 schema |
+| `XRF55_HAR/csi_jepa/room515_data.py`（新） | Room515HAR/Dataset/collate（镜像 room638 接口）；env_source {pc,pc_tx,pc_trx}；split seen（分层 85/15）| session（整会话留出）|
+| `XRF55_HAR/har_515_downstream.py`（新） | 5 类下游（probe/ft/scratch + 部分迁移 + matched 配方 + 独立 generator）；`--split-mode {seen,session}`、`--env-source` |
+| `XRF55_HAR/configs/har_515.yaml`（新） | 128ch×300t，patch(16,100)→24 CSI tokens；matched loc/HAR95 配方 |
+
+638 下游 `cache_env` 读 `load_map_points()`（xyz）已自动用新点云；`env_room638.npz` 辐射列供 pc_tx/pc_trx（脚本接入待 D96c）。人工决策：真实数据不做含材质点云；5 类含 BASE；窗长 3s；sim→real 允许。515 数据规模警告：169 样本（train 144），结论以臂差为主。
+
+**D95 多 seed 复核（2026-12-26，seed2=3408；详见 PROJECT_LOG §13.25）**：prod none 0.661 → mat8 0.683（+2.26pp）/ pc_tx 0.668（+0.68pp，符号翻转未确认）；room none 0.663 → mat8 0.689（+2.56pp）/ pc_tx 0.690（**+2.71pp，两 seed 差 0.11pp，macro +4.17pp，最稳**）。种子噪声地板 ±1–2pp；增益集中于 sit_down/stand_up/fall/type_keyboard/wave 弱类；prod 方向结论需 recipe_aug 批或 3+ seed。
+
+**D96 结果与修正（PROJECT_LOG §13.26，2026-12-26）**：
+- R515 首轮全臂崩塌（0.24 = 多数类）→ 根因欠训练（144 train / batch 64 = 60 步）；标签对齐验证 100%（逐包 label vs cue 窗）无数据 bug；tiny 配方（`configs/har_515_tiny.yaml` batch16/100ep ≈900 步）修正后 train 0.986 / test 0.640；638 同建 `configs/har_room638_tiny.yaml`（batch32/100ep）。
+- 515 tiny 2–3 seed 矩阵：none 0.500±0.14、pc 0.507、pc_tx 0.467、pc_trx 0.453——种子噪声 **±14pp** ≫ 效应，**515 现状无法分辨条件化**（价值 = sim→real 试验台 + 管线）。
+- 638 新点云矩阵（matched 20ep）：none 0.3952 / pc 0.3713 / pc_tx 0.383 / pc_trx 0.353——**真实域条件化无增益**（候选因素：真实点云粗糙、收发目测坐标误差、硬件信息量小、任务可分性低）；与 v3 仿真 room +2.5–2.7pp（两 seed 稳健）对照 → 增益目前只在仿真域成立。
+- `har_room638_downstream.py` 增 `--env-source {pc,pc_tx,pc_trx}`（读 env_room638.npz 辐射列 + npz 内统计 z-score）+ results 记 env_source。

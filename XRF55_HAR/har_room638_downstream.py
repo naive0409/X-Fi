@@ -66,14 +66,27 @@ def evaluate(encoder, head, loader, device, provider, cache_env):
 
 _ENV_CACHE = {}
 
+ENV_SOURCES = {'pc': 'xyz', 'pc_tx': 'xyz_itx', 'pc_trx': 'xyz_itx_irx'}
 
-def cache_env(key):
-    "room638 单场景缓存键（全数据集同一点云）。"
-    if key in _ENV_CACHE:
+
+def make_cache_env(corpus, env_source, stats):
+    "room638 单场景缓存键（全数据集同一点云；env_source 决定是否带辐射列）。"
+    env_npz_path = os.path.join('..', 'data', 'room638_map', 'env_room638.npz')
+    base = _CORPUS.load_map_points()[:, :3].astype(np.float32)   # (M,3) xyz
+    pts = base
+    if env_source != 'pc':
+        with np.load(env_npz_path, allow_pickle=True) as f:
+            pts = np.asarray(f[ENV_SOURCES[env_source]], dtype=np.float32).copy()
+        mean, std = stats
+        pts[:, 3:] = np.clip((pts[:, 3:] - mean) / np.maximum(std, 1e-6),
+                             -4.0, 4.0)
+
+    def cache_env(key):
+        if key not in _ENV_CACHE:
+            _ENV_CACHE[key] = pts
         return _ENV_CACHE[key]
-    pts = _CORPUS.load_map_points()                  # (M,4) [x,y,z,intensity]
-    _ENV_CACHE[key] = np.asarray(pts, dtype=np.float32)[:, :3]   # 只用 xyz
-    return _ENV_CACHE[key]
+
+    return cache_env
 
 
 _CORPUS = None
@@ -105,6 +118,11 @@ def main():
     parser.add_argument('--scene-mode', type=str, default=None,
                         choices=['pc', 'none', 'onehot'],
                         help='覆盖 cfg.model.scene_mode（多 seed 复验 pc/none 对照用）')
+    parser.add_argument('--env-source', type=str, default=None,
+                        choices=['pc', 'pc_tx', 'pc_trx'],
+                        help='D96c：pc=xyz / pc_tx=xyz+I_tx / pc_trx=xyz+I_tx+I_rx'
+                             '（读 data/room638_map/env_room638.npz 辐射列，z-score '
+                             '用 npz 内统计；缺省 config data.env_source / pc）')
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -134,6 +152,26 @@ def main():
     dc = cfg['data']
     _CORPUS = Room638HAR(cache_dir=dc.get('cache_dir'), domain=args.domain,
                          violence=args.violence)
+    env_source = args.env_source or dc.get('env_source', 'pc')
+    env_stats = None
+    if env_source != 'pc':
+        env_npz_path = dc.get('env_npz',
+                              os.path.join('..', 'data', 'room638_map',
+                                           'env_room638.npz'))
+        with np.load(env_npz_path, allow_pickle=True) as f:
+            key = ENV_SOURCES[env_source]
+            shape_ok = (env_source == 'pc_tx'
+                        and f[key].shape[1] == 4) or \
+                       (env_source == 'pc_trx' and f[key].shape[1] == 5)
+            assert shape_ok, f'{env_npz_path} 无 {key} 列'
+            if env_source == 'pc_tx':
+                env_stats = (np.asarray([f['itx_mean'][0]], dtype=np.float32),
+                             np.asarray([f['itx_std'][0]], dtype=np.float32))
+            else:
+                env_stats = (np.asarray(f['trx_mean'], dtype=np.float32),
+                             np.asarray(f['trx_std'], dtype=np.float32))
+        print(f'env_source={env_source}: 辐射列来自 {env_npz_path} '
+              f'(mean={env_stats[0].round(3)}, std={env_stats[1].round(3)})')
     print(f"domain={args.domain} violence={args.violence}: "
           f"{_CORPUS.n_classes} 类 ({', '.join(_CORPUS.class_names)}) | "
           f"样本 {len(_CORPUS.idx)}")
@@ -151,6 +189,7 @@ def main():
     print(f'train {len(tr)} / test {len(te)} | classes {_CORPUS.n_classes} '
           f'({", ".join(_CORPUS.class_names)})')
     n_workers = int(dc.get('num_workers', 4))
+    cache_env = make_cache_env(_CORPUS, env_source, env_stats)
     train_loader = DataLoader(Room638Dataset(_CORPUS, tr),
                               batch_size=dc['batch_size'], shuffle=True,
                               num_workers=n_workers, collate_fn=room638_collate)
@@ -185,7 +224,9 @@ def main():
                        csi_time_steps=int(hcg['time_steps']),
                        csi_patch_c=int(hcg['patch_c']),
                        csi_patch_t=int(hcg['patch_t']),
-                       geo_dropout=float(mcg.get('geo_dropout', 0.0))).to(device)
+                       geo_dropout=float(mcg.get('geo_dropout', 0.0)),
+                       pc_in_dim={'pc': 3, 'pc_tx': 4, 'pc_trx': 5}[
+                           env_source]).to(device)
     if ckpt is not None:
         # 形状不匹配的键（CSI tokenizer 因 (2,256)->(90,1600) 几何不同）剔除后加载
         # ——即 transformer blocks/norm/场景支路权重迁移，CSI tokenizer 随机重初始化
@@ -292,6 +333,7 @@ def main():
         json.dump({'run_name': run_name, 'method': args.method,
                    'pretrained': args.pretrained, 'head_arch': 'pool',
                    'domain': args.domain, 'violence': args.violence,
+                   'env_source': env_source,
                    'label_fraction': args.label_fraction,
                    'n_train': len(tr), 'n_test': len(te),
                    'accuracy': acc, 'per_class_acc': per_class,

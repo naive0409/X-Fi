@@ -2286,3 +2286,105 @@ room（未见场景；test 3,582 窗；锚点 none 0.6614/0.6179）：
 - **onehot 双向皆负**（prod −12.07pp，train 0.974 记忆）：HAR 生产级划分下场景 id 是纯查表噪声——再次确认点云内容（几何/材质/Tx 锚点）才是增益来源，与定位 pc>onehot 结论一致。
 - **幅度对照（诚实声明）**：定位 seen-scene pc−none = −3.46m（−85%），HAR prod mat8−none = +3.41pp——任务可分性差异决定了增益幅度；且 HAR 单 seed、2,436 test 窗，+3.41pp 的置信区间未量化（下一步多 seed）。
 - **待办**：① mat8 prod/room 多 seed（`--train-seed 3408/3409`）确认 +3.4pp 稳健性；② post-fix concat 基线与 recipe_aug（50ep+aug）组合的 mat8（matched 配方无增强，可能非 HAR 最优训练配置——mat8 + recipe_aug 或再高）；③ C3 坐标辐射图编码器（2D map + 独立编码器 + cross-attn）按 loc/HAR 一致机制实现；④ loc 侧 mat8（Tx+Rx 双锚）不可行（Rx=标签），但可比 loc 的 mat7 vs HAR mat8 的对称性已隐含验证。
+
+**D95 多 seed 复核（seed2=3408，2026-12-26，人工执行六条；同一划分/test 集，仅换初始化+数据序）**：
+
+overall / macro 两 seed（Δ 为同 seed 内相对 none）：
+
+| split | arm | seed1 | seed2 | 均值 | Δ 均值 | macro Δ 均值 | 判定 |
+|:--|:--|:--|:--|:--|:--|:--|:--|
+| prod | none | 0.6585 | 0.6630 | 0.6608 | — | — | 锚点 |
+| prod | pc_tx | 0.6778 (+1.93) | 0.6572 (−0.58) | 0.6675 | +0.68pp | +1.05pp | **符号翻转，未确认** |
+| prod | mat8 | 0.6925 (+3.41) | 0.6741 (+1.11) | 0.6833 | **+2.26pp** | +2.73pp | 均正，幅度较单 seed 下调 |
+| room | none | 0.6614 | 0.6653 | 0.6634 | — | — | 锚点 |
+| room | pc_tx | 0.6879 (+2.65) | 0.6929 (+2.76) | 0.6904 | **+2.71pp** | **+4.17pp** | 两 seed 几乎重合，最稳 |
+| room | mat8 | 0.6787 (+1.73) | 0.6991 (+3.38) | 0.6889 | **+2.56pp** | +3.55pp | 两 seed 均正，确认 |
+
+per-class 准确率与变化（每类三列 = 两 seed 均值 acc；Δ = 相对同 seed none 的两 seed 均值变化，括号内 s1/s2 分列，单位 pp）：
+
+prod（seen-scene）：
+
+| class | none 均值 | pc_tx 均值（Δ） | mat8 均值（Δ） |
+|:--|:--|:--|:--|
+| walk | 0.604 | 0.604 (+0.0, −1.1/+1.1) | 0.621 (+1.8, +6.4/−2.9) |
+| walk_slow | 0.689 | 0.707 (+1.9, +3.1/+0.7) | 0.682 (−0.7, −4.4/+3.1) |
+| jog | 0.786 | 0.771 (−1.4, +0.0/−2.9) | 0.816 (**+3.0**, +1.8/+4.3) |
+| stand_idle | 0.878 | 0.886 (+0.8, +3.9/−2.3) | 0.907 (**+2.9**, +2.7/+3.1) |
+| wave | 0.864 | 0.859 (−0.4, +1.7/−2.6) | 0.896 (**+3.2**, +3.9/+2.6) |
+| type_keyboard | 0.761 | 0.788 (+2.6, +7.5/−2.3) | 0.786 (+2.4, +5.6/−0.8) |
+| sit_down | 0.302 | 0.369 (**+6.7**, +7.9/+5.6) | 0.349 (**+4.8**, +4.8/+4.8) |
+| stand_up | 0.515 | 0.573 (**+5.8**, +0.3/+11.2) | 0.573 (**+5.8**, +6.7/+4.9) |
+| fall | 0.339 | 0.363 (+2.4, +10.7/−6.0) | 0.411 (**+7.1**, +13.1/+1.2) |
+| bend_pickup | 0.531 | 0.453 (**−7.8**, −4.5/−11.1) | 0.500 (−3.1, +1.0/−7.3) |
+
+room（unseen-scene）：
+
+| class | none 均值 | pc_tx 均值（Δ） | mat8 均值（Δ） |
+|:--|:--|:--|:--|
+| walk | 0.583 | 0.591 (+0.8, −1.3/+2.8) | 0.602 (+1.8, −2.2/+5.8) |
+| walk_slow | 0.663 | 0.648 (−1.5, +0.5/−3.4) | 0.623 (−4.0, −3.2/−4.8) |
+| jog | 0.821 | 0.810 (−1.2, +0.0/−2.4) | 0.799 (−2.2, +2.9/−7.4) |
+| stand_idle | 0.913 | 0.912 (−0.1, +2.6/−2.9) | 0.909 (−0.4, +1.3/−2.2) |
+| wave | 0.826 | 0.853 (**+2.6**, +2.9/+2.4) | 0.864 (**+3.7**, +3.3/+4.2) |
+| type_keyboard | 0.807 | 0.869 (**+6.1**, +8.0/+4.3) | 0.859 (**+5.1**, +5.7/+4.6) |
+| sit_down | 0.313 | 0.424 (**+11.1**, +8.1/+14.1) | 0.399 (**+8.6**, +3.5/+13.6) |
+| stand_up | 0.514 | 0.564 (**+5.0**, +5.1/+4.9) | 0.616 (**+10.2**, +10.4/+10.0) |
+| fall | 0.238 | 0.398 (**+16.0**, +5.8/+26.2) | 0.364 (**+12.6**, +1.9/+23.3) |
+| bend_pickup | 0.439 | 0.468 (+2.8, +0.5/+5.1) | 0.438 (−0.1, −5.9/+5.7) |
+
+**多 seed 判定**：
+1. **未见场景（room）条件化增益稳健**：pc_tx +2.71pp（两 seed 差 0.11pp）、mat8 +2.56pp，macro +4.17/+3.55pp——HAR 上最可信的正结果。
+2. **prod mat8 平均 +2.26pp 为正但较单 seed 头条（+3.41）下调**；prod pc_tx 符号翻转未确认——prod 方向的主张需 recipe_aug 批或 3+ seed。
+3. **种子噪声地板 ±1–2pp**（同臂换 seed：none 0.4pp、条件臂 1.8–2.1pp）→ 单 seed <2pp 差异一律不可当证据（与 D92b 教训一致；D95 中 prod pc +0.29pp 属噪声）。
+4. **增益集中在环境上下文敏感的弱类**：room 上 sit_down（+8.6~+11.1）、stand_up（+5.0~+10.2）、fall（+12.6~+16.0）、type_keyboard（+5.1~+6.1）、wave；prod 上 mat8 九类为正（除 bend_pickup −3.1）；pc_tx 半数类别两 seed 反号（单 seed 不可靠）。fall 类 test 样本最少，s2 波动最大（+26.2pp），读数以两 seed 均值为准。
+5. 与定位对照：定位 mat7 未见场景 −0.98m（两 seed 稳定）；HAR 未见场景 pc_tx/mat8 +2.5–2.7pp（两 seed 稳定）——**跨任务、跨 seed 的"环境条件化在未见场景上有效"互证成立**。
+
+### 13.26 真实数据接入：room515（ESP32 新采集）+ room638 更新点云（D96，2026-12-26）
+
+**人工决策**：① 真实数据集上**不做含材质点云**（mat* 不适用）；② 515 = 5 类（空房间 BASE + 4 单人动作）；③ 窗长 3s（trials.csv cue_start_s/cue_stop_s，实测 2.815–3.193s）；④ 采样率远低于标称 100Hz 则不强行重采到 100Hz（实测 burst：包间中位 7.7µs / burst ~9 包 @197Hz / burst 间隔 p90 46ms；3s 窗内中位 268 包 ≈ **89.3Hz 有效率**，故重采样网格按 100Hz 名义、burst 覆盖率 100% 无需特殊填充）；⑤ 638 map.pcd 已更新（更符合采集时情况，坐标系未变）；⑥ unseen-scene 允许 sim→real 路线。
+
+**515 数据清洗与缓存（`build_515_cache.py` → `data/room515_cache/`）**：
+- 解析 20 场次（single 8 / double 12）的 `*_data.npz`（36,250 包 × 128 SC complex64）+ `trials.csv`；
+- **仅单人 8 场次入 5 类任务**：每场次 4 动作 × 5 有效重复（cue 窗 ≈3s）+ 有效 BASE；**BASE 无 cue 列** → 用 [start_s, end_s]（30s 空房间）中段切 3s 窗（每场次 1 个有效 BASE → 最多 ~8 窗中取中段 1 窗，实际 9 个 BASE 样本）；
+- **burst 感知重采样**：cue 窗内包线性插值到 T_CANON=300（3s@100Hz 名义网格）；距最近真实包 >0.15s 的网格点标无效并记录 valid_frac（实测全部 1.00——burst 密度足够）；过滤 validity≠有效（15 条）；
+- 产物：`csi_amp.npy (169,128,300) f32` / `labels.npy` / `mask5.npy` / `meta.json`（TX (1.34869,-5.39668,0.814407)、RX (1.14869,-7.49668,0.814407)，人工提供）；5 类分布 {空房间 9, 正常走过 40, 快走急停 40, 快速挥手 40, 原地热身 40}；双人 12 场次暂不入任务（label=-1 预留）。
+
+**515 环境点云（`export_515_env_pc.py` → `data/room515_map/env_room515.npz`）**：
+Map_room515/map.pcd（68,089 点 xyz+intensity，真实扫描无材质）→ `xyz (M,3)` / `xyz_itx (M,4)` / `xyz_itx_irx (M,5)` + itx/trx z-score 统计 + tx/rx/r_h（R_H=5.0；I_tx 覆盖 41,525 点、I_rx 39,685 点）。
+
+**638 点云更新（`export_638_env_pc.py` → 重生成 `data/room638_map/env_room638.npz`）**：
+人工更新 `Intel5300_CSI_dat2csv/Map_room638/map.pcd`（24,768 点）→ `build_room638_map.py` 重清洗（24,661 点，封门+剔外）→ 发现旧 `env_room638.npz`（25,183 点，今日 11:07 生成）基于旧清洗版已过期 → 重生成同 schema npz（xyz 与 load_map_points 逐位一致；I_tx 11,950 / I_rx 21,314 覆盖点；旧文件备份 `env_room638_old25183.npz`）。注意：room638_downstream 的 `cache_env` 只读 `load_map_points()`（xyz），已自动用新点云；`env_room638.npz` 的辐射列供 pc_tx/pc_trx 臂使用（脚本侧尚未接入——638 下游仍 xyz-only，接入待 D96c）。
+
+**515 下游（`csi_jepa/room515_data.py` + `har_515_downstream.py` + `configs/har_515.yaml`）**：
+镜像 638 管线（cls 头/probe-ft-scratch/部分迁移/独立 DataLoader generator/cosine+warmup2+clip）；`env_source ∈ {pc, pc_tx, pc_trx}`（无材质）；split `seen`（样本级分层 85/15：144/25）| `session`（`--holdout-session S04_P2_01` 整场留出：148/21——同房间不同会话，严格说仍是见过场景，跨房间 unseen 走 sim→real）。har_csi 几何：128 ch × 300 t，patch (16,100) → grid (8,3)=24 CSI tokens。冒烟（pc_tx seen 2 batch）通过。
+**注意（515 数据规模）**：169 样本（train 144）远小于 v3 合成（14,532）——结果方差大，结论以相对臂差为主；onehot 在单场景 515 上退化为常数（n_scenarios=1 时 pc_tx 与 onehot 无对照意义，矩阵只设 none/pc/pc_tx/pc_trx）。
+
+**真实数据矩阵（D96 命令交付；等 GPU）**：
+- 515 seen（144 train/25 test）：`{none, pc, pc_tx, pc_trx}` × `har_scratch`（matched 配方 20ep）；
+- 515 sim→real：`--pretrained` 各仿真 ckpt（PC_v3har raw 几何不匹配 128×300 → tokenizer 重初始化；先试 `PC_pc_sionna`）零样本 probe 与 finetune；
+- 638 seen：`har_room638_downstream.py` 用新 map 重跑 `{none, pc}` × `har_room638_matched.yaml`（用户已建）+ pc_tx/pc_trx 接入后补两臂；
+- 638↔515 跨房间互测与 v3+real 混合训练：后续批次。
+
+**D96 真实数据结果（2026-12-26，人工执行 A–D + agent 诊断修正）**：
+
+**① R515 首轮全部崩塌（acc 0.240 = 多数类；含 ft_sionna）——根因 = 欠训练，非数据**：
+- 标签对齐已验证：逐包 label 字段 vs cue 窗 100% 一致（S01_P1_01 全部有效 trial 的窗内逐包标签 top-1 = 试次标签；BASE 中段窗 205/205 空房间）→ 缓存/清洗无 bug；
+- 根因：144 train / batch 64 → **每 epoch 仅 3 步 × 20 ep = 60 步**，loss 冻结 ~1.52（≈ln5）、train acc 停在 0.236（多数类率）；
+- 修正 = tiny 配方（`configs/har_515_tiny.yaml`：batch 16 / 100 ep / warmup 5 ≈ 900 步）：train acc 0.986、test 0.640 → 任务本身可学；638 同建 `configs/har_room638_tiny.yaml`（batch 32 / 100 ep）。
+
+**② 515 修正后矩阵（tiny 配方 2–3 seed；seen split，test 25）**：
+
+| arm | acc 各 seed | 均值 | Δ vs none 均值 |
+|:--|:--|:--|:--|
+| none | 0.640 / 0.360 | 0.500 ±0.14 | — |
+| pc | 0.520 / 0.520 / 0.480 | 0.507 | ≈0（−12/+12pp 反号） |
+| pc_tx | 0.480 / 0.480 / 0.440 | 0.467 | −4.0pp |
+| pc_trx | 0.560 / 0.560 / 0.240 | 0.453 | −10.0pp |
+
+**③ R638 新点云矩阵（18 类，matched 配方 20ep；test 167）**：none **0.3952** / pc 0.3713（−2.4pp）/ pc_tx 0.383（−1.2pp）/ pc_trx 0.353（−4.2pp）；tiny 配方（3000 步）none = pc = 0.347（过拟合档，matched 20ep 更优）。
+
+**判定（真实数据 · 诚实版）**：
+1. **515 现状无法分辨条件化效应**：none 两 seed 差 0.64/0.36 → 种子噪声地板 **±14pp**，25 样本 test 每 1 样本 = 4pp ≫ 任何预期效应。515 当前价值 = sim→real 迁移试验台 + 管线打通；要可分辨需 k-fold（5×34）或扩采集。
+2. **638 真实数据上点云条件化无增益**（pc/pc_tx/pc_trx 均 ≤ none，−1.2~−4.2pp；单 seed）。与 v3 仿真 room pc_tx +2.71pp（两 seed 稳健）形成对照。候选因素：① 真实点云粗糙（Polycam 扫描 vs 仿真精确 mesh）；② Tx/Rx 人工目测坐标误差污染辐射列（638 rx z 精度低）；③ 真实硬件信息量小（Intel5300 3RX×30SC / ESP32 1RX×128SC vs 仿真 7RX×4ant×256SC）；④ 18 类任务可分性低（none 0.395）。
+3. **跨域总结**：环境条件化增益目前**只在仿真域成立**（v3 room pc_tx/mat8 两 seed 稳健 +2.5–2.7pp；定位 loc_v3 mat7 −24%）；真实域（638/515）未见——真实点云质量与收发标定精度是下一个待控制变量。
+4. `_har_0/1/2.sh` 为人工自维护启动脚本，agent 永不触碰/编辑（人工指示 2026-12-26）。
