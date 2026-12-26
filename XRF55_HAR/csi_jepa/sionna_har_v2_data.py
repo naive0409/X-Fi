@@ -85,7 +85,7 @@ class SionnaHarV2Corpus:
         assert task in TASKS, task
         assert input_mode in ('raw', 'dev', 'detrend'), input_mode
         assert baseline_source in ('rt', 'fm'), baseline_source
-        assert env_source in ('xyz', 'mat6', 'mat8'), env_source
+        assert env_source in ('xyz', 'pc_tx', 'mat6', 'mat7', 'mat8'), env_source
         assert input_repr in ('amp', 'reim'), input_repr
         assert ant_mode in ('all', 'ant0'), ant_mode
         assert sc_mode in ('full', 'mid128'), sc_mode
@@ -209,7 +209,7 @@ class SionnaHarV2Corpus:
                                  'room': w['room'], 'layout': w['layout'],
                                  'label': label(w),
                                  'key': (f"scene_{w['room']}_L{w['layout']}"
-                                         if self.env_source == 'mat8'
+                                         if self.env_source in ('pc_tx', 'mat7', 'mat8')
                                          else f"scene_{w['room']}"),
                                  'split': 'train' if w['prod'] in self.train_prods
                                  else 'test'})
@@ -226,7 +226,7 @@ class SionnaHarV2Corpus:
             print('pplcnt pc_balanced: 1 人窗生产级子样 68/12 生产')
 
         # ---- 房间/场景表（xyz：room 级共享；mat8：布局感知 (room,layout) 级）
-        if self.env_source == 'mat8':
+        if self.env_source in ('pc_tx', 'mat7', 'mat8'):
             pairs = sorted({(s['room'], s['layout']) for s in self.samples})
             self.scene_id = {f'scene_{r}_L{l}': i for i, (r, l) in enumerate(pairs)}
             self.scenes = [{'key': f'scene_{r}_L{l}', 'room': r, 'layout': l}
@@ -259,17 +259,31 @@ class SionnaHarV2Corpus:
         return c * 2 if self.input_repr == 'reim' else c
 
     def scene_env_points(self, scene_idx):
-        "场景点云：xyz=房间 3D；mat6=6D 材质点云；mat8=8D 材质辐射点云（列已标准化）。"
+        """场景点云：xyz=房间 3D；pc_tx=xyz+I_tx(4D)；mat6=6D 材质；
+        mat7=6D+I_tx(7D)；mat8=6D+I_tx+I_rx(8D)（附加列按训练集统计标准化）。"""
         sc = self.scenes[scene_idx]
         pts = None
-        if self.env_source == 'mat6':
+        norm_log = True
+        if self.env_source == 'pc_tx':
+            room, layout = sc['room'], sc['layout']
+            p = os.path.join(self.env_dir, f'scene_{room}.npz')
+            with np.load(p) as f:
+                xyz = np.asarray(f['xyz_fps'] if 'xyz_fps' in f.files else f['xyz'],
+                                 dtype=np.float32)                   # (2048,3)
+            b = self._fm_geometry(room, layout)
+            R_H, z_tx = 5.0, float(b['tx'][2])
+            i_tx = np.where(np.hypot(xyz[:, 0] - b['tx'][0],
+                                     xyz[:, 1] - b['tx'][1]) <= R_H, z_tx, 0.0)
+            pts = np.concatenate([xyz, i_tx[:, None]], axis=1).astype(np.float32)
+            norm_log = False                    # 唯一附加列是 I_tx（非 σ）
+        elif self.env_source == 'mat6':
             room = int(str(sc['key']).split('_')[1])
             mat_dir = self.mat_dir or os.path.join(REPO, '..', 'data',
                                                    'har_env_pc_mat_5g')
             path = os.path.join(mat_dir, f'scene_{room}.npz')
             with np.load(path) as f:
                 pts = np.asarray(f['xyz_mat_fps'], dtype=np.float32)  # (2048,6)
-        elif self.env_source == 'mat8':
+        elif self.env_source in ('mat7', 'mat8'):
             room, layout = sc['room'], sc['layout']
             mat_dir = self.mat_dir or os.path.join(REPO, '..', 'data',
                                                    'har_env_pc_mat')
@@ -281,14 +295,22 @@ class SionnaHarV2Corpus:
             R_H, z_tx, z_rx = 5.0, float(b['tx'][2]), float(b['rx'][0][2])
             i_tx = np.where(np.hypot(pts6[:, 0] - b['tx'][0],
                                      pts6[:, 1] - b['tx'][1]) <= R_H, z_tx, 0.0)
-            i_rx = np.where(np.hypot(pts6[:, 0] - b['rx'][0][0],
-                                     pts6[:, 1] - b['rx'][0][1]) <= R_H, z_rx, 0.0)
-            pts = np.concatenate([pts6, i_tx[:, None], i_rx[:, None]],
-                                 axis=1).astype(np.float32)           # (2048,8)
+            if self.env_source == 'mat7':
+                pts = np.concatenate([pts6, i_tx[:, None]], axis=1).astype(np.float32)
+            else:
+                i_rx = np.where(np.hypot(pts6[:, 0] - b['rx'][0][0],
+                                         pts6[:, 1] - b['rx'][0][1]) <= R_H, z_rx, 0.0)
+                pts = np.concatenate([pts6, i_tx[:, None], i_rx[:, None]],
+                                     axis=1).astype(np.float32)       # (2048,8)
         if pts is not None:
             if self._mat_norm is not None:
-                from csi_jepa.pointcloud import apply_mat_norm
-                pts = apply_mat_norm(pts, *self._mat_norm)
+                from csi_jepa.pointcloud import apply_feat_norm
+                m, s = self._mat_norm
+                if self.env_source == 'pc_tx':
+                    # I_tx 的统计是 stats 第 4 列（index 3）
+                    pts = apply_feat_norm(pts, m[3:4], s[3:4], log_sigma=False)
+                else:
+                    pts = apply_feat_norm(pts, m, s, log_sigma=True)
             return pts
         path = os.path.join(self.env_dir, sc['key'] + '.npz')
         with np.load(path) as f:

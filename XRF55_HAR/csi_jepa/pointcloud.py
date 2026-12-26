@@ -28,23 +28,28 @@ from torch import nn
 from csi_jepa.model import CSITokenizer
 from jepa_modules import PreLNBlock
 
-def apply_mat_norm(pts, mean, std):
-    """材质/辐射附加列标准化（D94b）：col3 σ 先取 log10（消 metal σ=1e7
-    量纲爆炸），随后 cols[3:] 按训练集逐列 mean/std 做 z-score。
-    pts: (N,D≥3) [x,y,z,σ,ε,t,(I_tx),(I_rx)]；mean/std 长度 = D-3，与 cols[3:]
-    对齐（loc_v3 mat7 第 4 列=i_tx；HAR mat8 第 4/5 列=I_tx/I_rx）。"""
+def apply_feat_norm(pts, mean, std, log_sigma=False):
+    """点云附加列标准化（D94b，泛化版）：可选 col3 log10（σ 列，消 metal
+    σ=1e7 量纲爆炸），然后 cols[3:] 按训练集逐列 mean/std 做 z-score 并截断 ±4。
+    pts: (N,D≥3) [x,y,z,feat...]；mean/std 长度 = D-3，与 cols[3:] 对齐。"""
     pts = np.asarray(pts, dtype=np.float32).copy()
     if pts.shape[1] <= 3:
         return pts
-    pts[:, 3] = np.log10(np.maximum(pts[:, 3], 1e-12))
+    if log_sigma:
+        pts[:, 3] = np.log10(np.maximum(pts[:, 3], 1e-12))
     m = np.asarray(mean, dtype=np.float32)
     s = np.maximum(np.asarray(std, dtype=np.float32), 1e-6)
     k = pts.shape[1] - 3
     assert len(m) >= k and len(s) >= k, (pts.shape, m.shape, s.shape)
     pts[:, 3:] = (pts[:, 3:] - m[:k]) / s[:k]
-    # metal σ=1e7 经 log10 后仍可能 ~10σ（罕见点）：截断到 ±4 防梯度主导
     pts[:, 3:] = np.clip(pts[:, 3:], -4.0, 4.0)
     return pts
+
+
+def apply_mat_norm(pts, mean, std):
+    """材质/辐射附加列标准化：col3 σ 先 log10，再 z-score（见 apply_feat_norm）。
+    pts: (N,D≥3) [x,y,z,σ,ε,t,(I_tx),(I_rx)]。"""
+    return apply_feat_norm(pts, mean, std, log_sigma=True)
 
 
 # ---------------------------------------------------------------- patch 预计算

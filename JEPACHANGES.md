@@ -375,3 +375,18 @@ PROJECT_LOG §12.4（预注册）。
 **D94c 补（见 PROJECT_LOG §13.24 末）**：新增 `configs/loc_v3_eval_interp_{pc,mat6,mat7}.yaml`（seen-scene held-out-sample，per-scene interp 90/10；train 431,568 / test 47,952；stats 用 `loc_v3_stats_8x256_s1000.npz`）；`pc_csi_downstream_fp.py` 修复 `train_frac` 按 split 类型分流（scene 用 scene_train_frac，interp 用 train_frac default 0.9）；冒烟通过。
 
 **D94c + mat7 seed2 结果（PROJECT_LOG §13.24，2026-12-25）**：interp seen-scene：none 4.089m / pc **0.627** / onehot 0.761 / mat6 0.634 / **mat7 0.589m（med 0.377，%<1m 86.4%）**——pc−none −3.462m（98.2% scenes）；pc−onehot −0.134m（t=9.8）；mat7−pc −0.038m（t=−6.2）；mat7−onehot −0.172m。scene-split mat7 seed2 2.978m / med 2.506 / %<1m 17.5% vs seed1 3.014/2.599/13.7%（差 −0.036±0.079m ns；corr 0.79）→ 未见场景增益双 seed 稳定。
+
+### 13p. HAR loc-aligned conditioning matrix（D95，2026-12-25）
+
+| 文件 | 内容 |
+|:--|:--|
+| `XRF55_HAR/csi_jepa/pointcloud.py`（扩） | `apply_feat_norm(..., log_sigma=False)` 泛化；`apply_mat_norm` 委托之 |
+| `XRF55_HAR/csi_jepa/sionna_har_v2_data.py`（扩） | `env_source` 增 `pc_tx`(4D xyz+I_tx)/`mat7`(7D 6D+I_tx)；`pc_tx/mat7/mat8` 布局感知场景键；各 env 按训练集 stats 标准化（pc_tx 用 index3 I_tx 列、mat7 用前4列、mat8 前5列） |
+| `XRF55_HAR/sionna_har_v2_downstream.py`（扩） | `--env-source` choices 增 pc_tx/mat7；`--env-mat-stats` 覆盖；pc_in_dim map 3/4/6/7/8；stats 缓存 env 后缀统一 `_{env_source}`；results 记 env_mat_stats |
+| `XRF55_HAR/configs/sionna_har_v3_raw_rx7_recipe_matched.yaml`（新） | loc_v3 对齐配方：20ep/lr1e-3/cosine+warmup2/wd0.05/clip1/dropout0.1/无 aug/LS0.0，raw amp rx7，env 由 CLI 切换；split prod（seen-scene）或 `--split room`（unseen-scene，80/400） |
+| `data/har_env_pc_mat_stats_{prod,room}.npz`（新） | 训练房间材质/辐射统计（prod 399 房/792 实例；room 320 房/635 实例） |
+| `data/sionna_har_v2_stats_har_{pc_tx,mat7}_ant4_sc256_rx7_c5.npz`（新） | prod split channel_std 缓存复制；room split 统计缓存（`..._room_ant4_sc256_rx7_c5.npz` 及后缀副本） |
+
+`pc_tx`/`mat7` prod 冒烟通过；CPU 归一化/形状检查通过。七臂 × 两 split 命令见交付消息；条件差异与 inline 问题回答见 PROJECT_LOG §13.25。
+
+**D95 结果（PROJECT_LOG §13.25，2026-12-26）**：prod（seen-scene）：none 0.6585 → pc_tx 0.6778（+1.93pp）/ mat7 0.6728（+1.44）/ **mat8 0.6925（+3.41pp，macro +4.16pp，9/10 类胜）**；onehot 0.5378（−12.07pp）。room（unseen-scene）：none 0.6614 → pc_tx 0.6879（+2.65）/ mat7 0.6845（+2.32）/ mat8 0.6787（+1.73）。**Tx 辐射锚点是 HAR 条件化增益的关键因子**（pc_tx > mat6 ≈ pc；mat8 双锚最佳）；与定位机理同构；onehot 双向皆负。单 seed 待多 seed 复核。

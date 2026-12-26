@@ -2237,3 +2237,52 @@ CUDA_VISIBLE_DEVICES=1 $C --task har    --method har_scratch --scene-mode none -
 - **同场景未见样本上 scene 条件化全部生效**：pc−none = **−3.462 m**（98.2% 场景更好，t=−56.4）；pc 显著优于 onehot：**pc−onehot = −0.134 m**（pc 在 67.7% 场景更好，t=9.8）→ 点云几何内容在见过场景上明确优于场景 id 查表；mat6≈pc（+0.007m，t=1.3 ns）；**mat7 再优于 pc：−0.038 m / −6.1% mean（median −9.8%，62.2% 场景更好，t=−6.2，95% CI [−0.050,−0.026]）**；mat7−onehot = −0.172m（76.7% 场景，t=−12.8）。
 - **未见场景（scene-split）mat7 第二 seed 复核**：`LOCv3_mat7_s2` = 2.978m / median 2.506 / %<1m 17.45% vs s1 3.014/2.599/13.71% → seed 差 −0.036±0.079m（t=−0.5，ns；per-scene corr 0.79）；两 seed 相对 none(3.990m) 均 **−0.98m / −24~25%**（s1 配对 t=−9.0，72% 场景更好）→ **未见场景增益稳定复现**。
 - **汇总判读**：① 见过场景/未见样本：环境条件化（pc/mat）相对 none 是压倒性增益（0.59–0.63 vs 4.09），且点云几何 > onehot，mat7 最佳；② 未见场景：普通 pc/mat6/onehot 无一泛化（train loss 0.02 记忆训练场景；4.05–4.41 劣于 none 3.99），**唯一泛化的是 mat7（材质+Tx 辐射）**；③ 因此"点云在定位上是否有效"取决于**是否含 Tx 坐标/辐射锚点**与**评估是否跨场景**：含 Tx 辐射的 mat7 同时赢在见过场景（小幅）和未见场景（大幅），这正对应 ChannelFM-GT 的 coordinate radiation map 机制；④ 单 seed 限制：mat7 scene-split 已双 seed 复现，interp 五臂仍单 seed（pc/onehot/mat6/mat7 同 seed 对齐）。
+
+### 13.25 HAR loc 对齐矩阵（D95，2026-12-25；看到定位提升后在感知任务上复核）
+
+**动因**：定位上 mat7 在 seen 与 unseen 场景均提升，但 HAR 此前一直零增益；需把 loc_v3 的 run 配置搬回 HAR（中心仍是感知任务），优先"见过的场景、没见过的样本"，并同做"未见场景"。新增 `mat8`（感知任务 rx 已知、I_rx 不泄漏标签）与 `pc_tx`（普通 xyz 点云 + I_tx，4D）两组。
+
+**配置与控制变量（已尽最大努力对齐 loc_v3 run 配置）**：
+- 新配置 `configs/sionna_har_v3_raw_rx7_recipe_matched.yaml`：与 loc_v3 同配方——PCSIJEPA dim256 depth8 heads4 ffn1024 dropout0.1 / scene_fusion concat / n_patches64 patch_size32；AdamW lr 1e-3（head+backbone）/ wd 0.05 / cosine + warmup **2** / grad_clip 1.0 / **20 epochs** / **无数据增强** / **label_smoothing 0.0**（= loc_v3 finetune 配方；相对此前 HAR raw 最优 recipe_aug 的 50ep + augment + LS0.1 + warmup3 是有意对齐改动）。
+- 新增 env_source：`pc_tx`（xyz+I_tx 4D）、`mat7`（6D 材质+I_tx 7D，与 loc_v3 mat7 定义一致）、已有 `mat6`（6D）、`mat8`（6D+I_tx+I_rx 8D，仅感知任务可加）；布局感知场景键 `pc_tx/mat7/mat8`（I_tx 依赖 (room,layout) 的 tx 坐标；mat6 仍 room 级）；`pc_tx` 的 I_tx 用 stats 第 4 列（index3）标准化（不取 log），mat7/8 用 `apply_feat_norm(log_sigma=True)`。
+- 训练集统计（无泄漏）：`data/har_env_pc_mat_stats_prod.npz`（prod split 399 train rooms / 792 baseline 实例）、`data/har_env_pc_mat_stats_room.npz`（room split 320 train rooms / 635 实例）；loc 侧同理仅用 train scene 0–799。`--env-mat-stats` CLI 可覆盖（prod 默认 / room 传 room stats）。
+- 两种 split：① **见过的场景、没见过的样本** = HAR `prod` split（生产级 85/15：train 14,532 窗 / test 2,436 窗；train rooms 399，test rooms 264，263 重叠）；② **未见场景** = `--split room`（`room_holdout=80`：train 13,386 窗/320 房间，test 3,582 窗/80 房间，零重叠；20% 比例与 loc scene-split 800/200 一致）。
+- 七臂：`none`（scene_mode none）/ `pc`（xyz，mode pc）/ `onehot`（mode onehot）/ `pc_tx` / `mat6` / `mat7` / `mat8`（均 env_source + mode pc）。
+- channel_std 缓存：prod 后缀五份已就绪（`..._ant4_sc256_rx7_c5` + `_pc_tx/_mat6/_mat7/_mat8`，同一 raw 统计复制）；room split 的 `sionna_har_v2_stats_har_room_ant4_sc256_rx7_c5.npz` 由 room_holdout 训练窗子样现算并复制后缀。
+- **必须告知的条件差异（loc_v3 → HAR）**：① 数据集/输入：loc_v3 CSI 为单快照 complex re/im (8×256 → 32 CSI tokens, SNR20)，HAR 为 raw 窗 CSI 幅度 (7168×300 → 280 CSI tokens，7 RX×4 ant×256 SC×300 帧)；② 任务头/损失：loc 为 XY 回归 SmoothL1，HAR 为 10 类分类 CE；③ batch size：loc 256，HAR 64（7168 通道输入显存约束）；④ split 语义：loc interp 为逐 scene 轨迹 90/10、scene split 800/200；HAR prod 为生产级 85/15（room 重叠）、room holdout 80/400=20%；⑤ 评估指标：mean/median 误差 vs overall/macro acc。
+- 冒烟：`pc_tx` / `mat7`（prod split，batch64，2 batch）通过、产物已清；`pc_tx/mat6/mat7/mat8` CPU 归一化/形状检查通过（mat7 7D、mat8 8D、pc_tx 4D，有限且均值/方差量级正常）。
+
+**两个 inline 问题的回答（记录）**：
+- **仿照/复现深度够了吗**：输入信息层面已接近（6D 材质点云 Eq3-4 + Tx 辐射锚点 + 预处理修正），Tx 辐射正是 loc 正结果的关键；但架构上仍不完整：ChannelFM-GT 的 coordinate radiation map 是独立 2 通道 2D 图 + 专用坐标图编码器（当前只是逐点 I_tx 标量列）；跨模态 Transformer 融合仅实现可选 film/cross 轻量版（未验证）；结构化多径解码器/Hungarian 匹配/对抗训练、WiFo-M² ContraSoM 对比对齐、WWM MMoE 未实现。结论：机制探针层面找到了核心缺失因子，忠实复现层面还不够（C3 2D 坐标辐射图编码器为下一步）。
+- **材质量纲爆炸问题是否影响当前评估**：已修复（D94b）并被 loc_v3 全部 5 臂使用（pointcloud.py 16:22 修复后各 run 启动，mat6/mat7 配置含 `env_mat_stats`，且 pc/none/onehot 不受材质列影响）→ loc_v3 结果不受影响。pre-fix 的旧 HAR/LOC 结果/ckpt 受污染不可与之后结果比；本次 D95 HAR 矩阵统一用修复后代码 + train-split 统计（prod/room 各一份），无残留影响。
+
+**D95 结果（2026-12-26，人工执行七臂 × 两 split；matched 配方 20ep 无增强）**：
+
+prod（见过场景/没见样本；test 2,436 窗；锚点 none 0.6585/0.6244）：
+
+| arm | overall | Δ acc | macro | Δ macro | per-class win/lose | train acc |
+|:--|:--|:--|:--|:--|:--|:--|
+| pc | 0.6613 | +0.29pp | 0.6296 | +0.52pp | 6/3 | 0.806 |
+| onehot | 0.5378 | **−12.07pp** | 0.5231 | −10.13pp | 2/8 | 0.974（记忆） |
+| pc_tx | 0.6778 | +1.93pp | 0.6539 | +2.95pp | 7/2 | 0.833 |
+| mat6 | 0.6671 | +0.86pp | 0.6341 | +0.97pp | 5/4 | 0.819 |
+| mat7 | 0.6728 | +1.44pp | 0.6452 | +2.09pp | 8/2 | 0.872 |
+| **mat8** | **0.6925** | **+3.41pp** | **0.6660** | **+4.16pp** | **9/1** | 0.893 |
+
+room（未见场景；test 3,582 窗；锚点 none 0.6614/0.6179）：
+
+| arm | overall | Δ acc | macro | Δ macro | win/lose |
+|:--|:--|:--|:--|:--|:--|
+| pc | 0.6801 | +1.87pp | 0.6429 | +2.49pp | 8/2 |
+| onehot | 0.6173 | −4.41pp | 0.5956 | −2.24pp | 4/6 |
+| pc_tx | **0.6879** | **+2.65pp** | **0.6502** | **+3.23pp** | 8/1 |
+| mat6 | 0.6723 | +1.09pp | 0.6422 | +2.42pp | 7/3 |
+| mat7 | 0.6845 | +2.32pp | 0.6532 | +3.53pp | 7/3 |
+| mat8 | 0.6787 | +1.73pp | 0.6358 | +1.79pp | 7/3 |
+
+**判定（D95）**：
+- **HAR 首次出现环境条件化的系统性正增益**：prod 上 pc_tx +1.93 / mat7 +1.44 / **mat8 +3.41pp（macro +4.16pp，10 类 9 胜 1 负）**；room 上全部含信息臂为正（pc_tx +2.65 / mat7 +2.32 / pc +1.87）。此前所有 HAR 条件化零/负结果均在 pre-fix 代码 + 未对齐配方下测得——修复中心坐标/材质量纲 + loc 对齐配方（20ep 无增强 LS0）后，增益显现。
+- **与定位的机理同构**：Tx 辐射锚点是关键——prod 上 pc_tx(+1.93) > mat6(+0.86)≈pc(+0.29)，mat8(+3.41) > mat7(+1.44) > mat6；含 I_tx+I_rx 双锚点的 mat8 最佳；room 上 pc_tx 最佳（+2.65）。增益集中在 walk/type_keyboard/fall/stand_up 等此前弱类。
+- **onehot 双向皆负**（prod −12.07pp，train 0.974 记忆）：HAR 生产级划分下场景 id 是纯查表噪声——再次确认点云内容（几何/材质/Tx 锚点）才是增益来源，与定位 pc>onehot 结论一致。
+- **幅度对照（诚实声明）**：定位 seen-scene pc−none = −3.46m（−85%），HAR prod mat8−none = +3.41pp——任务可分性差异决定了增益幅度；且 HAR 单 seed、2,436 test 窗，+3.41pp 的置信区间未量化（下一步多 seed）。
+- **待办**：① mat8 prod/room 多 seed（`--train-seed 3408/3409`）确认 +3.4pp 稳健性；② post-fix concat 基线与 recipe_aug（50ep+aug）组合的 mat8（matched 配方无增强，可能非 HAR 最优训练配置——mat8 + recipe_aug 或再高）；③ C3 坐标辐射图编码器（2D map + 独立编码器 + cross-attn）按 loc/HAR 一致机制实现；④ loc 侧 mat8（Tx+Rx 双锚）不可行（Rx=标签），但可比 loc 的 mat7 vs HAR mat8 的对称性已隐含验证。

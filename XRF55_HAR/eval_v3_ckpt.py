@@ -103,7 +103,7 @@ def build_from_run(run_dir, device, ckpt_name='last.pth'):
         csi_channels=channels, csi_time_steps=int(hcg['time_steps']),
         csi_patch_c=patch_c, csi_patch_t=int(hcg['patch_t']),
         geo_dropout=float(mcg.get('geo_dropout', 0.0)),
-        pc_in_dim={'mat6': 6, 'mat8': 8}.get(env_source, 3),
+        pc_in_dim={'pc_tx': 4, 'mat6': 6, 'mat7': 7, 'mat8': 8}.get(env_source, 3),
         use_cls=(head_pool == 'cls'),
         scene_fusion=mcg.get('scene_fusion', 'concat')).to(device)
     head = ClsHead(int(mcg['dim']), corpus.n_classes, pool=head_pool).to(device)
