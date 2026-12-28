@@ -159,6 +159,63 @@ class OneHotPatchEncoder(nn.Module):
         return self.norm_out(h + self.pos_mlp(center_norm))
 
 
+class RadiationMapEncoder(nn.Module):
+    """C3（D97）：ChannelFM-GT Eq.1–2 式坐标辐射图 → tokens。
+
+    输入 (B, C, R, R) 俯视网格：通道 = TX / 合并 RX（圆内 = 节点高度/3，圆外 0），
+    由调用方按场景 bbox + 收发坐标渲染（下游 MapBank 缓存）。3 层 stride-2 卷积
+    → 1×1 升维 → 自适应池化 out_grid×out_grid → 展平 tokens。独立于点云支路
+    （模态分离——与逐点 I_tx 标量列的"涂色"式注入相对）。"""
+
+    def __init__(self, dim=256, in_ch=2, out_grid=4):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_ch, 32, 3, 2, 1), nn.GELU(),      # R   → R/2
+            nn.Conv2d(32, 64, 3, 2, 1), nn.GELU(),         # R/2 → R/4
+            nn.Conv2d(64, 128, 3, 2, 1), nn.GELU(),        # R/4 → R/8
+            nn.Conv2d(128, dim, 1), nn.GELU(),
+        )
+        self.pool = nn.AdaptiveAvgPool2d(out_grid)
+        self.norm = nn.LayerNorm(dim)
+
+    def forward(self, img):
+        h = self.pool(self.net(img))                       # (B, dim, og, og)
+        h = h.flatten(2).transpose(1, 2)                   # (B, og², dim)
+        return self.norm(h)
+
+
+class DelaunayGNNSceneEncoder(nn.Module):
+    """C6（D97）：SigMap (Map-as-a-Prompt) 式 Delaunay 图 GNN 场景编码器。
+
+    节点 = 环境点（xyz[, 材质列]）；邻接 = 2D Delaunay (x,y) 三角化的边（双向）；
+    2 轮 mean-aggregate 消息传递（残差）；按 patch 中心（复用 build_scene_patches
+    的 FPS 中心）软分配聚合出 K 个场景 tokens。替代 PointPatchTokenizer 的
+    "kNN 邻接 + Mini-PointNet"——保留显式三角邻接结构。"""
+
+    def __init__(self, dim=256, in_dim=3, rounds=2):
+        super().__init__()
+        self.node_mlp = nn.Sequential(
+            nn.Linear(in_dim, 64), nn.GELU(), nn.Linear(64, dim))
+        self.rounds = rounds
+        self.up = nn.ModuleList([
+            nn.Sequential(nn.Linear(dim, dim), nn.GELU(),
+                          nn.Linear(dim, dim)) for _ in range(rounds)])
+        self.norm = nn.LayerNorm(dim)
+
+    def forward(self, nodes, edge_index, assign):
+        "nodes (M,in_dim) / edge_index (2,E) / assign (K,M) 行归一化 → (K,dim)。"
+        h = self.node_mlp(nodes)
+        for r in range(self.rounds):
+            agg = torch.zeros_like(h)
+            agg.index_add_(0, edge_index[0], h[edge_index[1]])
+            deg = torch.zeros(h.size(0), 1, device=h.device)
+            deg.index_add_(0, edge_index[0],
+                           torch.ones(edge_index.size(1), 1, device=h.device))
+            h = h + self.up[r](agg / deg.clamp(min=1.0))
+        tok = assign @ h                                   # (K, dim)
+        return self.norm(tok)
+
+
 class _CSIOnlyView(nn.Module):
     """CSI-only 前向视图（共享子模块引用）——CSIEMATargetEncoder deepcopy 目标：
     目标分支 forward = 完整 CSI、无掩码、无场景（Phase B 验证设计）。"""
@@ -210,7 +267,8 @@ class PCSIJEPA(nn.Module):
                  scene_mode='pc', n_scenarios=8, n_patches=64, csi_channels=2,
                  csi_time_steps=256, csi_patch_c=None, csi_patch_t=32,
                  geo_dropout=0.0, pc_in_dim=3, use_cls=False,
-                 scene_fusion='concat'):
+                 scene_fusion='concat', map_in_ch=0, map_out_grid=4,
+                 scene_tokenizer='patch'):
         """csi_patch_c/patch_t：CSI token 化 patch（缺省 = 全通道 × 32 → sionna
         grid (1,8)；room638 HAR：channels=90/time=1600/patch(30,100) → grid
         (3,16)=48 token，每 token = 一条 RX × 100 包（~0.22s））。pc_in_dim：
@@ -225,8 +283,10 @@ class PCSIJEPA(nn.Module):
         super().__init__()
         assert scene_mode in ('pc', 'onehot', 'none')
         assert scene_fusion in ('concat', 'film', 'cross')
+        assert scene_tokenizer in ('patch', 'gnn')
         self.scene_mode = scene_mode
         self.scene_fusion = scene_fusion
+        self.scene_tokenizer = scene_tokenizer
         patch_c = csi_patch_c if csi_patch_c is not None else csi_channels
         self.tokenizer = CSITokenizer(csi_channels, csi_time_steps,
                                       patch_c=patch_c, patch_t=csi_patch_t, dim=dim,
@@ -237,7 +297,11 @@ class PCSIJEPA(nn.Module):
         # 否则 pc 支路建参消耗全局 RNG，pc vs none 对比被初始化+数据序混淆。
         _rng_state = torch.get_rng_state()
         if scene_mode == 'pc':
-            self.patch_net = PointPatchTokenizer(dim, geo_dropout, in_dim=pc_in_dim)
+            if scene_tokenizer == 'gnn':                   # C6：Delaunay GNN（D97）
+                self.patch_net = DelaunayGNNSceneEncoder(dim, in_dim=pc_in_dim)
+            else:
+                self.patch_net = PointPatchTokenizer(dim, geo_dropout,
+                                                     in_dim=pc_in_dim)
             self.scene = None
         elif scene_mode == 'onehot':
             self.patch_net = None
@@ -274,6 +338,15 @@ class PCSIJEPA(nn.Module):
                 self.cross_attn = nn.MultiheadAttention(
                     dim, num_heads, dropout=dropout, batch_first=True)
             torch.set_rng_state(_fs)
+        # C3：坐标辐射图编码器（RNG 隔离；--use-map 时由下游传 map_img）
+        self.map_net = None
+        self.n_map_tokens = 0
+        if map_in_ch > 0:
+            _fm = torch.get_rng_state()
+            self.map_net = RadiationMapEncoder(dim, in_ch=map_in_ch,
+                                               out_grid=map_out_grid)
+            self.n_map_tokens = map_out_grid * map_out_grid
+            torch.set_rng_state(_fm)
         self.n_patches = n_patches
         self.n_scene_tokens = 0 if scene_mode == 'none' else n_patches
         self.csi_grid = (csi_channels // patch_c, csi_time_steps // csi_patch_t)
@@ -292,7 +365,7 @@ class PCSIJEPA(nn.Module):
         return self._full_view
 
     def forward(self, csi, token_mask=None, patches=None, center_norm=None,
-                scenario_id=None, scene_tokens=None):
+                scenario_id=None, scene_tokens=None, map_img=None):
         """token_mask: (B, 8) bool 只作用于 CSI 位置 -> (B, num_tokens, dim)。
 
         scene_tokens 直通入口（与 FPCSIJEPA 同模式）：调用方按唯一场景分组编码后
@@ -315,6 +388,8 @@ class PCSIJEPA(nn.Module):
             x = torch.cat([s, c], dim=1)
         else:
             x = c
+        if self.map_net is not None and map_img is not None:
+            x = torch.cat([self.map_net(map_img), x], dim=1)   # map tokens 置于最前
         if self.use_cls:                                  # [CLS] 置于序列最前
             x = torch.cat([self.cls_token.expand(x.size(0), -1, -1), x], dim=1)
         for blk in self.blocks:

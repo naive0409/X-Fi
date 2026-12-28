@@ -65,9 +65,11 @@ class Room515HAR:
                     np.asarray(f['trx_std'], dtype=np.float32))
 
     def split(self, mode='seen', holdout_session=None, train_frac=0.85,
-              seed=3407):
+              seed=3407, fold=None, num_folds=5):
         """mode='seen'：样本级分层 85/15（见过场景/没见样本）。
-        mode='session'：整场 holdout_session 留出（未见会话；如 'S04_P2_01'）。"""
+        mode='session'：整场 holdout_session 留出（未见会话；如 'S04_P2_01'）。
+        mode='kfold'：分层 k-fold（fold=k 为 test，其余为 train）——小样本
+        压噪声的标准做法（D96：5-fold × test 33–34）。"""
         rng = np.random.RandomState(seed + 17)
         if mode == 'seen':
             tr, te = [], []
@@ -79,6 +81,18 @@ class Room515HAR:
                 te += ids[k:].tolist()
             return np.sort(np.array(tr)), np.sort(np.array(te)), \
                 f'seen-scenes stratified {train_frac}'
+        if mode == 'kfold':
+            assert fold is not None and 0 <= fold < num_folds, (fold, num_folds)
+            folds = [[] for _ in range(num_folds)]
+            for ci in range(self.n_classes):
+                ids = self.idx[self.labels == ci]
+                ids = rng.permutation(ids)
+                for j, gid in enumerate(ids):
+                    folds[j % num_folds].append(int(gid))
+            te = np.sort(np.array(folds[fold]))
+            tr = np.sort(np.array([g for j in range(num_folds) if j != fold
+                                   for g in folds[j]]))
+            return tr, te, f'{num_folds}-fold fold{fold}'
         if mode == 'session':
             assert holdout_session in set(self.sessions), holdout_session
             te = self.idx[self.sessions == holdout_session]

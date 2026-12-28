@@ -211,6 +211,7 @@ class SionnaHarV2Corpus:
                                  'key': (f"scene_{w['room']}_L{w['layout']}"
                                          if self.env_source in ('pc_tx', 'mat7', 'mat8')
                                          else f"scene_{w['room']}"),
+                                 'map_key': f"{w['room']}_{w['layout']}",
                                  'split': 'train' if w['prod'] in self.train_prods
                                  else 'test'})
         if task == 'pplcnt' and pc_balanced:
@@ -547,6 +548,7 @@ class V2WindowDataset(torch.utils.data.Dataset):
                 'label': s['label'],
                 'scenario': self.corpus.scene_id[s['key']],
                 'scene_key': s['key'],
+                'map_key': s['map_key'],
                 'prod': s['prod'], 't0': s['t0'],
                 **({'link_geom': self.corpus.link_geom_vec(s['room'], s['layout'])}
                    if self.corpus.link_geom else {})}
@@ -558,6 +560,7 @@ def sionna_har_v2_collate(batch):
            'label': torch.LongTensor([b['label'] for b in batch]),
            'scenario': torch.LongTensor([b['scenario'] for b in batch]),
            'scene_key': [b['scene_key'] for b in batch],
+           'map_key': [b['map_key'] for b in batch],
            'prod': torch.LongTensor([b['prod'] for b in batch])}
     if 'link_geom' in batch[0]:
         out['link_geom'] = torch.FloatTensor(np.stack([b['link_geom']

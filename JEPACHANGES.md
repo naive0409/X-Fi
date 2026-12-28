@@ -411,3 +411,23 @@ PROJECT_LOG §12.4（预注册）。
 - 515 tiny 2–3 seed 矩阵：none 0.500±0.14、pc 0.507、pc_tx 0.467、pc_trx 0.453——种子噪声 **±14pp** ≫ 效应，**515 现状无法分辨条件化**（价值 = sim→real 试验台 + 管线）。
 - 638 新点云矩阵（matched 20ep）：none 0.3952 / pc 0.3713 / pc_tx 0.383 / pc_trx 0.353——**真实域条件化无增益**（候选因素：真实点云粗糙、收发目测坐标误差、硬件信息量小、任务可分性低）；与 v3 仿真 room +2.5–2.7pp（两 seed 稳健）对照 → 增益目前只在仿真域成立。
 - `har_room638_downstream.py` 增 `--env-source {pc,pc_tx,pc_trx}`（读 env_room638.npz 辐射列 + npz 内统计 z-score）+ results 记 env_source。
+- **D96c v2（确定性代码）**：复现性验证通过（双跑 0.3234 逐位一致）；638 确定性矩阵 none 0.3713 / pc 0.3593 / pc_trx 0.3533 / pc_tx 0.3234——**环境臂全负**；坐标敏感性：I_tx 扰动 ±0.5m 改变 acc ±2–6pp（模型确实消费）但响应非单调，真值坐标下 pc_tx 仍 −4.8pp → 标定精度假说排除，真实域差距是结构性的（点云质量/CSI 信息量/任务可分性）。`sweep_638_calib.py` + `har_eval_results/R638cal_sweep.json`。
+- **D96d（515 五折，10 runs/臂）**：`Room515HAR.split('kfold')` + `--split-mode kfold --fold k --num-folds 5`；none 0.479±0.084 / pc 0.391±0.105（**配对 −8.8±4.2pp，t=−2.1 显著负**）/ pc_tx 0.438 / pc_trx 0.428——与 638 一致，真实域环境条件化 ≤ none。跨域终局与存留解释见 PROJECT_LOG §13.26 D96d。
+
+### 13r. 机制仿照组 C3/C5/C6 实现（D97，2026-12-27）
+
+| 文件 | 内容 |
+|:--|:--|
+| `XRF55_HAR/csi_jepa/pointcloud.py`（扩） | `RadiationMapEncoder`（C3：2 通道 64×64 坐标辐射图 → 16 tokens）；`DelaunayGNNSceneEncoder`（C6：2D Delaunay 邻接 + 2 轮消息传递 + patch 中心软分配）；`PCSIJEPA` 增 `map_in_ch/map_out_grid/scene_tokenizer`（map tokens 置于序列最前；map/gnn 建参 RNG 隔离） |
+| `XRF55_HAR/csi_jepa/sionna_har_v2_data.py`（扩） | 样本增 `map_key`（room_layout）；collate 透传 |
+| `XRF55_HAR/sionna_har_v2_downstream.py`（扩） | `--use-map/--map-res/--map-rm`（`map_imgs_for` 按 (room,layout) 缓存渲染，tx/rx 取 baselines npz）；`--ctr-weight`（C5 InfoNCE 对角正目标，投影头与分类头同 lr 组）；`--scene-tokenizer {patch,gnn}`（gnn：不连通大图拼接消息传递）；**deterministic 旗标**（cudnn.deterministic/benchmark=False）；results 记 use_map/ctr_weight/scene_tokenizer |
+
+冒烟：map（pc 与 none）、ctr、gnn 全过；InfoNCE target bug（scenario id → 对角）已修。命令与判据见 PROJECT_LOG §13.27。
+
+**D97 结果（PROJECT_LOG §13.27，确定性 prod，2026-12-27）**：none 0.6667 → pc −0.04pp（xyz 点云 seen-scene 精确零，确定性裁决）；C3 辐射图为负（pc_map −0.70 / none_map −0.86）；**C5 pc_ctr +1.81/+2.36pp**（唯一把 pc≈none 变成 pc>none 的机制，证实对齐假说）；**C6 gnn +1.48/+2.02pp**（图结构 > patch 编码）；pctx_ctr +0.04（I_tx 与 ctr 干扰）。HAR95aug：recipe_aug 对 raw prod 整体有害（aug_pc 0.6478 < det pc 0.6663）；aug 内 pc_tx +1.97 / mat8 +0.90。下一步 = 获胜机制组合（gnn+ctr / mat8+ctr）+ room 版 + scene-perm 探针。
+
+**D97b 组合/扫描（确定性 prod，2026-12-27）**：ctr 权重倒 U——0.1 +0.24、**0.2 +1.81/+2.36（甜点）**、0.5 −2.75（train 0.994 过拟合）；组合负交互：gnn_ctr 0.6544（train 0.964）、mat8_ctr 0.6433（train 0.996）均过拟合劣化 → **prod seen-scene 主线最佳 = pc + ctr 0.2 = 0.6847/0.6592**；room 确定性版 room_pc_ctr 0.6781/room_gnn 0.6748（待确定性 room 基线定臂差）。
+
+**D97c room 确定性基线（2026-12-27）**：none 0.6686 → **pc 0.6876（+1.90/+2.18pp）** / pc_ctr 0.6781 / gnn 0.6748。**D97 最终图景**：未见场景（room）普通 xyz 点云 +1.90pp 确定性成立（与 loc_v3 mat7、D95 mat8/pc_tx 互证）；见过场景（prod）xyz=精确零、对比对齐 pc_ctr +1.81 是唯一钥匙。**机制选择规则：未见场景用 pc，见过场景用 pc+ctr0.2**。v3 下游全面确定性化，单 run 可比；历史非确定性数字仅作方向参考。
+
+**D97d room 矩阵定版（2026-12-28）**：pc 0.6876（+1.90，最佳）> none_map 0.6792（仅辐射图 +1.06）> pc_ctr 0.6781 > gnn 0.6748 ≈ mat8 0.6734（确定性 +0.47，D95 room +2.5–2.7 大部分为运行噪声）> none > pc_map −0.42 >> pctx_ctr −2.88 / mat8_ctr −5.11（ctr×强列过拟合）。**room 实用结论：未见场景条件化用普通 xyz 点云即可**；seen/unseen 增益模式互补（seen=pc_ctr、unseen=pc）构成完整机制刻画。

@@ -95,8 +95,10 @@ def main():
                         choices=['pc', 'pc_tx', 'pc_trx'],
                         help='覆盖 cfg.data.env_source')
     parser.add_argument('--split-mode', type=str, default='seen',
-                        choices=['seen', 'session'])
+                        choices=['seen', 'session', 'kfold'])
     parser.add_argument('--holdout-session', type=str, default='S04_P2_01')
+    parser.add_argument('--fold', type=int, default=0)
+    parser.add_argument('--num-folds', type=int, default=5)
     parser.add_argument('--label-fraction', type=float, default=1.0)
     parser.add_argument('--limit-train-batches', type=int, default=0)
     parser.add_argument('--run-name', type=str, default=None)
@@ -133,6 +135,9 @@ def main():
     if args.split_mode == 'seen':
         tr, te, note = _CORPUS.split('seen', train_frac=dc.get('train_frac', 0.85),
                                      seed=cfg['seed'])
+    elif args.split_mode == 'kfold':
+        tr, te, note = _CORPUS.split('kfold', fold=args.fold,
+                                     num_folds=args.num_folds, seed=cfg['seed'])
     else:
         tr, te, note = _CORPUS.split('session',
                                      holdout_session=args.holdout_session)
@@ -296,6 +301,7 @@ def main():
                    'pretrained': args.pretrained, 'env_source': env_source,
                    'split_mode': args.split_mode,
                    'holdout_session': args.holdout_session,
+                   'fold': args.fold, 'num_folds': args.num_folds,
                    'seed': cfg['seed'], 'label_fraction': args.label_fraction,
                    'n_train': len(tr), 'n_test': len(te),
                    'accuracy': acc, 'macro_acc': macro,

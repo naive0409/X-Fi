@@ -174,13 +174,36 @@ def corpus_env(corpus, scene_idx):
 
 
 def scene_tokens_for(encoder, provider, corpus, batch, device, perm=None):
-    "唯一场景分组 pc tokens（perm 非 None = eval 期场景错配）。"
+    "唯一场景分组场景 tokens（pc/onehot/gnn；perm 非 None = eval 期场景错配）。"
     scen = batch['scenario'].to(device)
     scen_eff = scen[perm] if perm is not None else scen
     if encoder.scene_mode == 'none':
         return None
     uniq, inv = torch.unique(scen_eff, return_inverse=True)
     keys = [corpus.scenes[int(u)]['key'] for u in uniq.tolist()]
+    if getattr(encoder, 'scene_tokenizer', 'patch') == 'gnn':   # C6：Delaunay GNN
+        graphs = [gnn_graph_for(corpus, int(u)) for u in uniq.tolist()]
+        # 各场景节点/边数不同 → 拼成不连通大图一次消息传递（分量间无交互，等价
+        # 于逐图计算），再按 64 tokens/场景切回
+        Ms = [len(g['nodes']) for g in graphs]
+        K = graphs[0]['assign'].shape[0]
+        offs = np.concatenate([[0], np.cumsum(Ms)[:-1]])
+        nodes_cat = np.concatenate([g['nodes'] for g in graphs], axis=0)
+        ei_cat = np.concatenate(
+            [g['edge_index'] + off for g, off in zip(graphs, offs)], axis=1)
+        n_m = int(sum(Ms))
+        assign_cat = np.zeros((K * len(graphs), n_m), dtype=np.float32)
+        r = c0 = 0
+        for g, mi in zip(graphs, Ms):
+            assign_cat[r:r + K, c0:c0 + mi] = g['assign']
+            r += K
+            c0 += mi
+        tok = encoder.patch_net(
+            torch.as_tensor(nodes_cat, device=device).float(),
+            torch.as_tensor(ei_cat, device=device).long(),
+            torch.as_tensor(assign_cat, device=device))
+        s = tok.view(len(graphs), K, -1)                       # (U, K, dim)
+        return s[inv]
     pts = [provider.get(k, corpus_env(corpus, int(u))) for k, u in
            zip(keys, uniq.tolist())]
     patches = torch.as_tensor(np.stack([p['patches'] for p in pts]), device=device)
@@ -191,6 +214,78 @@ def scene_tokens_for(encoder, provider, corpus, batch, device, perm=None):
     else:
         s = encoder.patch_net(patches, center_norm)
     return s[inv]
+
+
+_GNN_CACHE = {}
+
+
+def gnn_graph_for(corpus, scene_idx):
+    "C6：场景 Delaunay 图（nodes xyz / 双向边 / patch 中心软分配），场景级缓存。"
+    if scene_idx in _GNN_CACHE:
+        return _GNN_CACHE[scene_idx]
+    from scipy.spatial import Delaunay, cKDTree
+    from csi_jepa.pointcloud import build_scene_patches
+    xyz = np.asarray(corpus_env(corpus, scene_idx), dtype=np.float32)[:, :3]
+    try:
+        d = Delaunay(xyz[:, :2])
+    except Exception:                                          # 退化：共线/单点
+        d = None
+    if d is None or len(d.simplices) == 0:
+        k = np.arange(len(xyz) - 1)
+        edge_index = np.stack([np.concatenate([k, k + 1]),
+                               np.concatenate([k + 1, k])]).astype(np.int64)
+    else:
+        edges = np.unique(np.concatenate([d.simplices[:, [0, 1]],
+                                          d.simplices[:, [1, 2]],
+                                          d.simplices[:, [2, 0]]]), axis=0)
+        edge_index = np.concatenate(
+            [edges, edges[:, ::-1]], axis=0).T.astype(np.int64)
+    pk = build_scene_patches(xyz, 64, 32)
+    _, ai = cKDTree(pk['centers']).query(xyz)
+    K, M = len(pk['centers']), len(xyz)
+    assign = np.zeros((K, M), dtype=np.float32)
+    assign[ai, np.arange(M)] = 1.0
+    assign /= assign.sum(axis=1, keepdims=True).clip(min=1.0)
+    g = {'nodes': xyz, 'edge_index': edge_index, 'assign': assign,
+         'center_norm': pk['center_norm']}
+    _GNN_CACHE[scene_idx] = g
+    return g
+
+
+_MAP_CACHE = {}
+
+
+def map_imgs_for(corpus, batch, device, res=64, r_m=0.6, h_norm=3.0):
+    "C3：batch 内唯一 (room,layout) 的坐标辐射图 (U,2,res,res) + inv（D97）。"
+    keys = batch['map_key']
+    uniq = list(dict.fromkeys(keys))
+    imgs = []
+    for key in uniq:
+        if key not in _MAP_CACHE:
+            room, layout = key.split('_')
+            g = corpus._fm_geometry(int(room), int(layout))
+            pts_path = os.path.join(corpus.env_dir, f'scene_{room}.npz')
+            with np.load(pts_path) as f:
+                pts = np.asarray(f['xyz_fps'] if 'xyz_fps' in f.files else f['xyz'],
+                                 dtype=np.float32)
+            bbox = np.stack([pts[:, :3].min(axis=0), pts[:, :3].max(axis=0)])
+            xs = np.linspace(bbox[0][0], bbox[1][0], res)
+            ys = np.linspace(bbox[0][1], bbox[1][1], res)
+            cx, cy = np.meshgrid(xs, ys)
+            def ch(p):
+                d = np.hypot(cx - p[0], cy - p[1])
+                return np.where(d <= r_m, p[2], 0.0)
+            tx_ch = ch(g['tx'])
+            rx_ch = np.zeros_like(tx_ch)
+            for r in g['rx']:
+                d = np.hypot(cx - r[0], cy - r[1])
+                rx_ch = np.where(d <= r_m, np.maximum(rx_ch, r[2]), rx_ch)
+            img = np.stack([tx_ch, rx_ch]).astype(np.float32) / h_norm
+            _MAP_CACHE[key] = img
+        imgs.append(_MAP_CACHE[key])
+    img = torch.as_tensor(np.stack(imgs), device=device)
+    inv = torch.as_tensor([uniq.index(k) for k in keys], device=device)
+    return img[inv]
 
 
 @torch.no_grad()
@@ -288,6 +383,20 @@ def main():
                         help='训练随机种子（初始化/shuffle/增强/dropout）；缺省='
                              'config seed。划分始终由 config seed 决定 → 可固定'
                              '划分做多种子复现（D92b）')
+    parser.add_argument('--use-map', action='store_true',
+                        help='D97 C3：坐标辐射图编码器（Eq.1–2：场景 bbox 2D 网格，'
+                             'TX/RX 圆内=高度；独立 CNN → 16 tokens；可与点云共存）')
+    parser.add_argument('--map-res', type=int, default=64)
+    parser.add_argument('--map-rm', type=float, default=0.6,
+                        help='辐射圆半径（米，Eq.2 的 R_n）')
+    parser.add_argument('--ctr-weight', type=float, default=0.0,
+                        help='D97 C5：场景↔CSI 对比对齐 InfoNCE 权重'
+                             '（ContraSoM 式；0=关；建议 0.1–0.5）')
+    parser.add_argument('--scene-tokenizer', type=str, default=None,
+                        choices=['patch', 'gnn'],
+                        help='D97 C6：pc 场景 tokenizer——patch=FPS+kNN+PointNet'
+                             '（旧）/ gnn=Delaunay 三角化图 GNN（SigMap 式）；'
+                             '缺省 config model.scene_tokenizer / patch')
     parser.add_argument('--limit-train-batches', type=int, default=0)
     parser.add_argument('--run-name', type=str, default=None)
     parser.add_argument('--save-json', type=str, default=None)
@@ -305,6 +414,9 @@ def main():
     train_seed = int(args.train_seed if args.train_seed is not None
                      else cfg.get('train_seed', cfg['seed']))
     torch.manual_seed(train_seed)
+    # D96c 可复现性：cuDNN 原子操作非确定性曾致 638 同配置差 ~10pp
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
     run_name = (args.run_name or datetime.now().strftime('%Y%m%d_%H%M%S')
                 ).replace(os.sep, '_')
@@ -447,7 +559,21 @@ def main():
                        pc_in_dim=({'pc_tx': 4, 'mat6': 6, 'mat7': 7,
                                    'mat8': 8}.get(env_source, 3)),
                        use_cls=(head_pool == 'cls'),
-                       scene_fusion=mcg.get('scene_fusion', 'concat')).to(device)
+                       scene_fusion=mcg.get('scene_fusion', 'concat'),
+                       scene_tokenizer=(args.scene_tokenizer or
+                                        mcg.get('scene_tokenizer', 'patch')),
+                       map_in_ch=(2 if (args.use_map or dc.get('use_map', False))
+                                  else 0),
+                       map_out_grid=4).to(device)
+    use_map = bool(args.use_map or dc.get('use_map', False))
+    if use_map:
+        print(f'use_map=C3 坐标辐射图: res={args.map_res}, R_m={args.map_rm} '
+              f'(TX+合并RX 两通道, 高度/3), map_tokens=16')
+    ctr_weight = float(args.ctr_weight)
+    if ctr_weight > 0:
+        print(f'ctr_weight={ctr_weight}（C5 场景↔CSI InfoNCE 对比对齐）')
+    if (args.scene_tokenizer or mcg.get('scene_tokenizer', 'patch')) == 'gnn':
+        print('scene_tokenizer=gnn（C6 Delaunay 图 GNN 场景编码器）')
     n_transfer = n_skip = 0
     if ckpt is not None:
         own = encoder.state_dict()
@@ -509,10 +635,20 @@ def main():
     stage = cfg['finetune'] if finetuning else cfg['probe']
     for p in encoder.parameters():
         p.requires_grad_(finetuning)
+    # C5 对比对齐投影头（与分类头同 lr 组；probe 时也训练——冻结 encoder 下
+    # 对比对齐仍可作用）？
+    ctr_heads = None
+    if ctr_weight > 0:
+        ctr_heads = torch.nn.ModuleDict({
+            'c': torch.nn.Linear(int(mcg['dim']), 128),
+            's': torch.nn.Linear(int(mcg['dim']), 128)}).to(device)
+        ctr_heads.requires_grad_(True)
     if finetuning:
+        ctr_group = ([{'params': ctr_heads.parameters(),
+                       'lr': stage['head_lr']}] if ctr_heads is not None else [])
         optimizer = torch.optim.AdamW(
-            [{'params': head.parameters(), 'lr': stage['head_lr']},
-             {'params': [p for p in encoder.parameters() if p.requires_grad],
+            [{'params': head.parameters(), 'lr': stage['head_lr']}] + ctr_group +
+            [{'params': [p for p in encoder.parameters() if p.requires_grad],
               'lr': stage['backbone_lr']}],
             weight_decay=stage['weight_decay'])
     else:
@@ -554,7 +690,10 @@ def main():
                 break
             csi = batch['csi'].to(device)
             s_tokens = scene_tokens_for(encoder, _PROVIDER, corpus, batch, device)
-            z = encoder(csi, scene_tokens=s_tokens)
+            map_img = (map_imgs_for(corpus, batch, device, res=args.map_res,
+                                    r_m=args.map_rm)
+                       if use_map and encoder.map_net is not None else None)
+            z = encoder(csi, scene_tokens=s_tokens, map_img=map_img)
             link = batch['link_geom'].to(device) if args.link_geom else None
             out = head(z, link) if args.link_geom else head(z)
             labels_b = batch['label'].to(device)
@@ -574,6 +713,14 @@ def main():
                 loss = F.cross_entropy(out, labels_b, weight=class_weights,
                                        label_smoothing=label_smoothing)
                 pred_b = out.argmax(dim=1)
+            if ctr_weight > 0 and ctr_heads is not None and s_tokens is not None:
+                # C5 InfoNCE：同场景 (CSI 池化, 场景池化) 为正对、跨场景为负对
+                n_pre = encoder.n_map_tokens + s_tokens.size(1)
+                c_p = F.normalize(ctr_heads['c'](z[:, n_pre:].mean(dim=1)), dim=1)
+                s_p = F.normalize(ctr_heads['s'](s_tokens.mean(dim=1)), dim=1)
+                logits_ctr = c_p @ s_p.t() / 0.1
+                tgt = torch.arange(c_p.size(0), device=c_p.device)  # 对角=自身场景正对
+                loss = loss + ctr_weight * F.cross_entropy(logits_ctr, tgt)
             optimizer.zero_grad()
             loss.backward()
             if grad_clip > 0:
@@ -644,6 +791,10 @@ def main():
                    'baseline_source': args.baseline_source,
                    'env_source': env_source,
                    'env_mat_stats': dc.get('env_mat_stats'),
+                   'use_map': use_map, 'map_res': args.map_res,
+                   'map_rm': args.map_rm, 'ctr_weight': ctr_weight,
+                   'scene_tokenizer': (args.scene_tokenizer or
+                                       mcg.get('scene_tokenizer', 'patch')),
                    'link_geom': bool(args.link_geom),
                    'input_repr': input_repr,
                    'ant_mode': corpus.ant_mode, 'sc_mode': corpus.sc_mode,

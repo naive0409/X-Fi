@@ -2388,3 +2388,117 @@ Map_room515/map.pcd（68,089 点 xyz+intensity，真实扫描无材质）→ `xy
 2. **638 真实数据上点云条件化无增益**（pc/pc_tx/pc_trx 均 ≤ none，−1.2~−4.2pp；单 seed）。与 v3 仿真 room pc_tx +2.71pp（两 seed 稳健）形成对照。候选因素：① 真实点云粗糙（Polycam 扫描 vs 仿真精确 mesh）；② Tx/Rx 人工目测坐标误差污染辐射列（638 rx z 精度低）；③ 真实硬件信息量小（Intel5300 3RX×30SC / ESP32 1RX×128SC vs 仿真 7RX×4ant×256SC）；④ 18 类任务可分性低（none 0.395）。
 3. **跨域总结**：环境条件化增益目前**只在仿真域成立**（v3 room pc_tx/mat8 两 seed 稳健 +2.5–2.7pp；定位 loc_v3 mat7 −24%）；真实域（638/515）未见——真实点云质量与收发标定精度是下一个待控制变量。
 4. `_har_0/1/2.sh` 为人工自维护启动脚本，agent 永不触碰/编辑（人工指示 2026-12-26）。
+
+**D96c 坐标敏感性扫描 v1 作废 + 测量有效性发现（2026-12-26，agent 执行）**：
+- `sweep_638_calib.py` v1 结果作废：`make_cache_env` 硬编码 base npz 路径，`--env-npz` 被忽略 → 8 个扰动 run 全部在**同一输入**上训练（rx_z+0.3 变体 npz 与 base 逐位相等已验证；pc_tx 本就不用 I_rx）。
+- **更重要的发现：638 matched 配方训练存在 ~10pp 运行间非确定性**——同 config + 同 seed 3407 + 同数据的一批 run 产出 acc {0.383, 0.2934×4, 0.3174, 0.3353, 0.3952, 0.3473}（cuDNN 原子操作非确定性 × 638 下游无显式 DataLoader generator/无 deterministic 旗标）。
+- 修复：① `--env-npz` 透传进 `make_cache_env`；② `torch.backends.cudnn.deterministic=True / benchmark=False`；③ train_loader 显式 generator（D92b 同款）。复现性双跑验证中（GPU1）。
+- **影响评估**：638 单 run 对比（含"真实域条件化无增益"结论）在确定性建立前**不可靠**；515 kfold（GPU0 在跑）用 5 折平均天然抑制该噪声但未加旗标（读数仍有效，方差略高）；v3 合成域结论受影响较小（D95 关键 delta 均为两 seed 一致方向）。后续 638/515 全部 run 需 deterministic 旗标或多 run 均值。
+
+**D96c v2 结果（确定性代码，2026-12-26/27）**：
+- **复现性验证通过**：R638_pc_tx 同命令双跑 = 0.3234 / 0.3234（逐位一致）；sweep 中 4 个 rx 扰动（不影响 I_tx）= base 0.3234 精确相等 → 同输入同输出，确定性成立。
+- **638 确定性矩阵（18 类，matched 20ep，test 167）**：none **0.3713** / pc 0.3593（−1.2pp）/ pc_trx 0.3533（−1.8pp）/ pc_tx 0.3234（−4.8pp）——**环境臂全部为负，测量现在可信**。
+- **坐标敏感性曲线（pc_tx，8 扰动确定性）**：base 0.3234；tx_x+0.5 → 0.2994、tx_x−0.5 → 0.3473、tx_y+0.5 → 0.3114、tx_y−0.5 → **0.3593**；rx 扰动 → 0.3234（不变，构造性）。
+- **判读**：① 模型**确实消费** I_tx 列（±0.5m 扰动改变 acc ±2–6pp，非死输入）；② 但响应**非单调/无系统方向**（同一 0.5m 位移方向不同结果差 6pp，且 tx_y−0.5 扰动反而比真值更好）→ I_tx 在 638 上表现为"噪声扰动旋钮"而非可用信息；③ 即便使用真值坐标（人工核验），pc_tx 仍 −4.8pp → **"标定精度"假说被排除**：638 缺增益不是坐标不准的问题，而是真实点云/硬件信息量/任务可分性的结构性差距（或 638 单房间 + Intel5300 3RX×30SC 下环境信息本就冗余——CSI 已隐含场景）。
+- **跨域终局（当前证据）**：仿真域（v3/loc_v3）条件化增益稳健成立（定位 −24% 误差、HAR room +2.5–2.7pp 两 seed）；真实域（638 确定性矩阵）条件化一致为负。差异不在坐标标定，指向真实数据的点云质量与 CSI 信息量差距。
+- 515 kfold 40 runs 进行中（GPU0，19/40）；HAR95aug 组在另一台机器训练中。
+
+**D96d 515 五折结果（2026-12-27，agent 代跑；每臂 10 runs = 5 折 × 2 seed，配对统计有效）**：
+
+| arm | acc 均值±std | macro | 配对 Δ vs none（同折同 seed） |
+|:--|:--|:--|:--|
+| none | **0.479 ± 0.084** | 0.435 | — |
+| pc | 0.391 ± 0.105 | 0.338 | **−8.8pp ± 4.2（t=−2.1，显著为负；仅 30% 折更好）** |
+| pc_tx | 0.438 ± 0.103 | 0.400 | −4.2pp ± 5.4（ns，40% 折更好） |
+| pc_trx | 0.428 ± 0.133 | 0.362 | −5.1pp ± 4.7（ns，30% 折更好） |
+
+- 515 五折把噪声从 ±14pp（单 split）压到 ±4–5pp（折均）——首次在真实数据上得到有误差条的臂差；kfold 代码：`Room515HAR.split('kfold')` + `har_515_downstream.py --split-mode kfold --fold k`。
+- **515 与 638 结论一致**：真实数据上环境条件化 ≤ none（515 甚至 pc 显著为负）；515 的 pc_tx（−4.2 ns）方向上好于 pc（−8.8 显著负）——Tx 辐射列在真实域有"减害"迹象但无增益。
+
+**D96 跨域总判读（两域四组有效测量后的终局）**：
+1. **仿真域**：环境条件化增益稳健成立——定位 loc_v3 mat7 未见场景 −24% 误差（两 seed）；HAR v3 room pc_tx/mat8 +2.5–2.7pp（两 seed）；
+2. **真实域**：638（确定性矩阵）与 515（五折配对）一致显示环境臂 ≤ none，pc 在 515 上显著为负（t=−2.1）；
+3. **已排除的解释**：坐标标定精度（638 扰动扫描：真值坐标仍 −4.8pp；模型确实消费 I_tx 但响应非单调）；训练/评估测量噪声（638 确定性化 + 515 五折均已建立有效协议）；
+4. **存留解释（按可能性）**：① 真实点云质量（扫描噪声/缺失 vs 仿真精确 mesh）；② 真实 CSI 信息量小（Intel5300 3RX×30SC / ESP32 1RX×128SC vs 仿真 7RX×4ant×256SC——环境信息可能已冗余地包含在 CSI 中）；③ 任务结构（真实动作类可分性低，none 0.395/0.479，容量瓶颈在动作判别而非环境）；
+5. **对中心问题的回答**："引入点云能否给感知任务带来增益"——仿真域**能**（且 Tx 辐射锚点是关键），真实域**当前不能**（且机制上表现为轻微有害）；下一步要么提升真实点云/标定质量，要么承认"仿真增益 → 真实迁移"存在域鸿沟，将其作为论文的边界刻画（与 C5 对比对齐、C6 prompt tuning 同为待试手段）。
+
+### 13.27 机制仿照组：C3 坐标辐射图 / C5 对比对齐 / C6 Delaunay GNN（D97，2026-12-27；仿真域先行）
+
+**人工决策**：C3/C5/C6 先在仿真数据（v3 HAR raw rx7 matched 配方，prod split）上尝试，真实数据等有结果再说；`_har_*.sh` 人工自维护。
+
+**实现（全部 XRF55_HAR/，RNG 隔离纪律延续——同 seed 下 map/gnn 臂与基线共享 blocks/head 初始化）**：
+- **C3 忠实版坐标辐射图（ChannelFM-GT Eq.1–2）**：`RadiationMapEncoder`（`csi_jepa/pointcloud.py`）——场景 bbox → 64×64 俯视网格，TX 通道 + 合并 RX 通道（Eq.2：节点投影 R_m=0.6m 圆内 = 节点高度/3，圆外 0），3×stride2 conv + 1×1 → dim → AdaptiveAvgPool 4×4 = **16 map tokens**；`PCSIJEPA` 增 `map_in_ch/map_out_grid`（map tokens 置于序列最前，RNG 隔离建参）；下游 `--use-map --map-res --map-rm`，`map_imgs_for()` 按 (room,layout) 缓存渲染图（tx/rx 来自 baselines npz；bbox 来自房间 env npz——与 env_source 无关）；dataset 增 `map_key`。对比：旧 pc_tx 的"逐点 I_tx 标量涂色"= 同一信息的最弱注入方式。
+- **C5 场景↔CSI 对比对齐（WiFo-M² ContraSoM 式）**：`--ctr-weight`（InfoNCE：同样本 (CSI 池化, 场景 token 池化) 经 Linear(256→128) 投影后互为正对、批内跨样本为负对，τ=0.1，对角=正目标）；投影头与分类头同 lr 组；直击"raw ckpt scene-perm 零下降 = 表征不消费场景内容"的根因。
+- **C6 Delaunay GNN 场景编码器（SigMap/Map-as-a-Prompt 式）**：`DelaunayGNNSceneEncoder`——节点=环境点 xyz，邻接=2D Delaunay (x,y) 三角化双向边，2 轮 mean-aggregate 消息传递（残差），按 FPS patch 中心软分配聚合 64 tokens；`--scene-tokenizer gnn`（场景数不同边数不同 → 拼不连通大图一次消息传递，数学等价逐图）；替代 PointPatchTokenizer 的 kNN+PointNet。
+- `sionna_har_v2_downstream.py` 加 **deterministic 旗标**（cudnn.deterministic/benchmark=False——D96c 同款；v3 域此前无此旗标，故 D95/HAR95 数字为非确定性抽样，臂内 seed 噪声 ±1–2pp 的结论仍有效，但 C3/C5/C6 对比统一在确定性代码下重跑基线）。
+
+**冒烟**：`--use-map`（pc 与 none 两 variant）、`--ctr-weight 0.2`、`--scene-tokenizer gnn`（块图修复后）全过，产物已清。InfoNCE 首版 bug（target 误用 scenario id → CUDA assert）已修为对角正目标。
+
+**实验矩阵（v3 prod，matched 20ep，确定性代码，seed 3407；每臂 ~1.5h）**：`HAR96_none` / `HAR96_pc`（确定性基线重跑——旧 HAR95 数字为非确定性抽样，不可与确定性 run 混比）/ `HAR96_pc_map`（C3a：pc+图）/ `HAR96_none_map`（C3b：仅图无点云）/ `HAR96_pc_ctr`（C5）/ `HAR96_pctx_ctr`（C5+Tx 辐射）/ `HAR96_gnn`（C6）。判据：相对确定性 none/pc 基线 ≥+2pp（确定性下单 run 可比）为正；C3 若正 → 用论文强度注入同一信息放大增益成立；C5 若正且 scene-perm 下降 → 对比对齐解决"不读场景 token"；C6 vs pc → 图结构 vs patch 编码。
+
+**D97 结果（确定性代码，prod/seen-scene，test 2,436；seed 3407；每臂单 run 可比）**：
+
+| arm | overall | Δ acc | macro | Δ macro | train acc |
+|:--|:--|:--|:--|:--|:--|
+| none（确定性基线） | 0.6667 | — | 0.6356 | — | 0.592 |
+| pc | 0.6663 | −0.04pp | 0.6289 | −0.67pp | 0.812 |
+| C3a pc_map | 0.6597 | −0.70pp | 0.6327 | −0.29pp | 0.824 |
+| C3b none_map | 0.6580 | −0.86pp | 0.6283 | −0.73pp | 0.804 |
+| **C5 pc_ctr** | **0.6847** | **+1.81pp** | **0.6592** | **+2.36pp** | 0.875 |
+| C5+Tx pctx_ctr | 0.6671 | +0.04pp | 0.6408 | +0.52pp | 0.990 |
+| **C6 gnn** | **0.6814** | **+1.48pp** | **0.6558** | **+2.02pp** | 0.860 |
+
+**判定（D97）**：
+1. **确定性基线裁决：prod seen-scene 上普通 xyz 点云条件化 = 精确零**（pc−none = −0.04pp）——与 D95 非确定性 +0.29pp 一致（噪声内），"xyz 点云在见过场景无增益"从"噪声内"升级为"确定性测量事实"。
+2. **C3 辐射图（2D 忠实版）为负**：pc_map −0.70pp、none_map −0.86pp——2D 图版注入**不如** mat8 的逐点辐射列（D95 mat8 prod +2.26 两 seed 均值，非确定性代码）。注意 D95 mat8 尚无确定性 run，C3 vs mat8 的严格对比待 deterministic mat8 补跑；但至少 2D 图版没有正增益。
+3. **C5 对比对齐 = 本轮唯一把"pc≈none"变成"pc>none"的机制**：pc_ctr +1.81/+2.36pp——证实根因假说（表征不消费场景 token），InfoNCE 强制对齐后点云信息开始被利用；副效应 train acc 0.812→0.875（辅助任务正则化作用）。
+4. **C6 Delaunay GNN 编码器 > patch 编码器**：gnn 0.6814 vs pc 0.6663（+1.48/+2.02pp）——图结构编码（保留邻接）优于 kNN patch+PointNet。
+5. **pctx_ctr 异常**：pc_tx 列加入后 ctr 增益消失（+0.04pp vs pc_ctr +1.81）且 train acc 0.990——I_tx 标量列与对比对齐相互干扰（或 seed 噪声），组合方式待改进（C3 图版 + ctr 或 mat8 + ctr）。
+6. **HAR95aug（recipe_aug 50ep+增强，5 组；无 aug_none；代码含 train_seed 未见 deterministic 旗标）**：prod aug_pc 0.6478 **低于** matched 确定性 pc 0.6663 → recipe_aug 对 raw prod 域整体有害（aug 是为 Δ 域 0.800 配置的）；aug 内 mat8 +0.90pp / pc_tx +1.97pp（vs aug_pc），room aug pc_tx 0.6979 / mat8 0.6762 与 matched 量级相当 → **(2)"继续提升增益"的答案：recipe_aug 不是方向，机制组（C5/C6）才是**。
+- **下一步**：组合获胜机制——`gnn + ctr`（C6×C5）、`mat8 + ctr`（确定性 mat8 顺带补齐 D95 归属）、ctr_weight 扫描（0.1/0.5）；room split 的 pc_ctr/gnn（未见场景）；pc_ctr scene-perm 探针验证场景消费。
+
+**D97b 组合与扫描结果（确定性代码，2026-12-27，人工执行 8 条）**：
+
+**① ctr 权重扫描（prod，patch tokenizer，锚 pc 0.6663/0.6289）**：w=0.1 → 0.6687/0.6384（+0.24/+0.95，弱正）；**w=0.2 → 0.6847/0.6592（+1.81/+2.36，最优）**；w=0.5 → 0.6388/0.6106（−2.75/−2.50，train acc 0.994 过拟合）→ **ctr=0.2 是甜点**，倒 U 型曲线。
+
+**② 组合臂（prod）**：`gnn_ctr` 0.6544（train 0.964）——**负交互**（低于 gnn 单独 0.6814 与 pc_ctr 0.6847）；`mat8_ctr` 0.6433（train 0.996）——同样过拟合劣化。模式：pc（xyz）+ ctr 0.2 是"金凤花"配置；加更多信息列（mat8）或更强编码器（gnn）在 16968 窗规模上推高 train acc → 过拟合 → test 下降。
+
+**③ room（未见场景，确定性）**：`room_pc_ctr` 0.6781/0.6428、`room_gnn` 0.6748/0.6280——待确定性 room none/pc 基线（~2 runs）才能定臂差；per-class 弱类仍为 fall/sit_down/bend_pickup。
+
+**当前 prod seen-scene 条件化主线最佳**：**pc + ctr 0.2 = 0.6847 / 0.6592**（vs none +1.81/+2.36pp，确定性单 run 可比）。机制组结论固化：C5 对比对齐（0.2）与 C6 GNN 编码器各自有效、不可叠加；C3 2D 图版无效。
+
+**D97c room 确定性基线补齐（2026-12-27，人工执行 2 runs；未见场景臂差定版）**：
+
+| arm（room，test 3,582，确定性） | overall | macro | Δ acc | Δ macro |
+|:--|:--|:--|:--|:--|
+| none | 0.6686 | 0.6273 | — | — |
+| **pc** | **0.6876** | **0.6491** | **+1.90pp** | **+2.18pp** |
+| pc_ctr | 0.6781 | 0.6428 | +0.95pp | +1.55pp |
+| gnn | 0.6748 | 0.6280 | +0.61pp | +0.07pp |
+
+**D97 系列最终图景（prod seen vs room unseen，全部确定性代码）**：
+- **未见场景（room）**：**普通 xyz 点云 pc +1.90/+2.18pp**——确定性测量下"环境点云在未见场景有增益"首次在 HAR 上直接成立（与 loc_v3 mat7 未见场景 −24%、D95 mat8/pc_tx room 两 seed +2.5–2.7pp 互证）；ctr 在 room 上无叠加（pc_ctr − pc = −0.95pp，轻微过对齐）；gnn 弱正（+0.61/+0.07）；
+- **见过场景（prod）**：xyz pc = 精确零（−0.04pp），**对比对齐是唯一钥匙**（pc_ctr +1.81/+2.36pp）——机理自洽：见过房间的 CSI 已隐含场景身份，环境点云冗余，需对比损失迫使消费；未见房间的 CSI 不含该房间特征，点云几何直接提供缺失信息；
+- **机制选择规则**：未见场景用 pc（普通点云）即可；见过场景用 pc + ctr 0.2；
+- 测量纪律固化：v3 下游已全面确定性化（cudnn.deterministic + 显式 generator），单 run 可比；历史非确定性数字（D95/HAR95 等）仅作方向参考。
+
+**D97d room 矩阵补齐（2026-12-28，人工执行 5 条；room 全矩阵定版，确定性代码）**：
+
+| arm（room，test 3,582） | overall | macro | Δ vs none | Δ vs pc | train acc |
+|:--|:--|:--|:--|:--|:--|
+| none | 0.6686 | 0.6273 | — | — | 0.838 |
+| **pc（xyz）** | **0.6876** | **0.6491** | **+1.90** | — | 0.838 |
+| none_map（仅辐射图） | 0.6792 | 0.6325 | +1.06 | −0.84 | 0.792 |
+| pc_ctr | 0.6781 | 0.6428 | +0.95 | −0.95 | 0.881 |
+| gnn | 0.6748 | 0.6280 | +0.61 | −1.28 | 0.825 |
+| mat8（确定性补齐） | 0.6734 | 0.6407 | +0.47 | −1.42 | 0.859 |
+| pc_map | 0.6644 | 0.6154 | −0.42 | −2.32 | 0.839 |
+| pctx_ctr | 0.6399 | 0.6031 | −2.88 | −4.77 | 0.989（过拟合） |
+| mat8_ctr | 0.6175 | 0.5862 | −5.11 | −7.01 | 0.996（过拟合） |
+
+**D97d 判读（room = 未见场景 80 房）**：
+1. **未见场景上环境信息确实有效，但"多即是少"**：pc（xyz 点云）+1.90pp 最佳；**none_map（仅辐射图，无点云）+1.06pp 次之**——TX/RX 位置图在未见场景单独携带信息；两者**拼接（pc_map）反而 −0.42pp**（干扰：2D 图 tokens 与 3D 点云 tokens 语义冲突/稀释）。
+2. **mat8 增益归属定版（D95 遗留问题）**：确定性 mat8 room = 0.6734，仅 +0.47pp（且低于 pc）——D95 非确定性两 seed 的 +2.5–2.7pp **大部分是运行间噪声**；mat8 的材质列在未见场景没有超越 xyz 的净贡献。
+3. **ctr×强环境列 = 过拟合陷阱**（pctx_ctr train 0.989 / mat8_ctr train 0.996，test −2.9/−5.1pp）——对比对齐压力 + 高维环境列在 14532 窗规模上必然过拟合；ctr 只适合裸 pc（金凤花配置再次确认）。
+4. **room 最终排序**：pc 0.6876 > none_map 0.6792 ≈ pc_ctr 0.6781 > gnn 0.6748 ≈ mat8 0.6734 > none 0.6686 > pc_map 0.6644 >> ctr×强列 0.62–0.64。**实用结论：未见场景条件化用普通 xyz 点云即可（+1.90pp），任何"增强"（材质/辐射列/图/ctr）在 room 上均无叠加价值。**
+5. **两场景对称终局**：seen（prod）xyz=零、pc_ctr +1.81 唯一有效；unseen（room）xyz +1.90 最佳、ctr 无叠加。**"环境点云对 HAR 有效，但增益模式由场景见没见过决定"**——这是可写进论文的完整机制刻画（配合定位域 loc_v3 mat7 未见场景 −24% 的互证）。

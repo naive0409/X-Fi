@@ -69,9 +69,11 @@ _ENV_CACHE = {}
 ENV_SOURCES = {'pc': 'xyz', 'pc_tx': 'xyz_itx', 'pc_trx': 'xyz_itx_irx'}
 
 
-def make_cache_env(corpus, env_source, stats):
+def make_cache_env(corpus, env_source, stats, env_npz_path=None):
     "room638 单场景缓存键（全数据集同一点云；env_source 决定是否带辐射列）。"
-    env_npz_path = os.path.join('..', 'data', 'room638_map', 'env_room638.npz')
+    if env_npz_path is None:
+        env_npz_path = os.path.join('..', 'data', 'room638_map',
+                                    'env_room638.npz')
     base = _CORPUS.load_map_points()[:, :3].astype(np.float32)   # (M,3) xyz
     pts = base
     if env_source != 'pc':
@@ -123,6 +125,8 @@ def main():
                         help='D96c：pc=xyz / pc_tx=xyz+I_tx / pc_trx=xyz+I_tx+I_rx'
                              '（读 data/room638_map/env_room638.npz 辐射列，z-score '
                              '用 npz 内统计；缺省 config data.env_source / pc）')
+    parser.add_argument('--env-npz', type=str, default=None,
+                        help='覆盖 env npz 路径（坐标敏感性扫描用：扰动版 npz）')
     args = parser.parse_args()
 
     with open(args.config) as f:
@@ -137,6 +141,9 @@ def main():
     device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
     print(f'Available downstream resources: {device}; method = {args.method}')
     torch.manual_seed(cfg['seed'])
+    # D96c 可复现性：cuDNN 原子操作非确定性曾致同配置同 seed 结果差 ~10pp
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
 
     run_name = (args.run_name or datetime.now().strftime('%Y%m%d_%H%M%S')
                 ).replace(os.sep, '_')
@@ -155,9 +162,9 @@ def main():
     env_source = args.env_source or dc.get('env_source', 'pc')
     env_stats = None
     if env_source != 'pc':
-        env_npz_path = dc.get('env_npz',
-                              os.path.join('..', 'data', 'room638_map',
-                                           'env_room638.npz'))
+        env_npz_path = (args.env_npz or dc.get('env_npz') or
+                        os.path.join('..', 'data', 'room638_map',
+                                     'env_room638.npz'))
         with np.load(env_npz_path, allow_pickle=True) as f:
             key = ENV_SOURCES[env_source]
             shape_ok = (env_source == 'pc_tx'
@@ -189,10 +196,16 @@ def main():
     print(f'train {len(tr)} / test {len(te)} | classes {_CORPUS.n_classes} '
           f'({", ".join(_CORPUS.class_names)})')
     n_workers = int(dc.get('num_workers', 4))
-    cache_env = make_cache_env(_CORPUS, env_source, env_stats)
+    cache_env = make_cache_env(_CORPUS, env_source, env_stats,
+                               env_npz_path=(args.env_npz if env_source != 'pc'
+                                             else None))
+    # 独立 shuffle 生成器（D92b 同款；shuffle 序只由 seed 决定）
+    train_gen = torch.Generator()
+    train_gen.manual_seed(int(cfg['seed']) + 1234)
     train_loader = DataLoader(Room638Dataset(_CORPUS, tr),
                               batch_size=dc['batch_size'], shuffle=True,
-                              num_workers=n_workers, collate_fn=room638_collate)
+                              num_workers=n_workers, collate_fn=room638_collate,
+                              generator=train_gen)
     test_loader = DataLoader(Room638Dataset(_CORPUS, te),
                              batch_size=dc['batch_size'], shuffle=False,
                              num_workers=n_workers, collate_fn=room638_collate)
