@@ -1,0 +1,56 @@
+seed: 3407
+data:
+  seq_dir: ../sionna_har_dataset_v3/productions
+  win_dir: ../sionna_har_dataset_v3/windows
+  env_dir: ../data/har_env_pc
+  cache_dir: ../sionna_har_dataset_v3/rx01_cache
+  ant_mode: all
+  sc_mode: full
+  train_frac: 0.85
+  include_test: false
+  batch_size: 256
+  num_workers: 8
+  val_split: 0.05
+  cache_max_gb: 8
+  pin_memory: false
+model:
+  dim: 256
+  depth: 8
+  num_heads: 4
+  ffn_dim: 1024
+  dropout: 0.0
+  scene_mode: none
+  n_patches: 64
+  patch_size: 32
+  geo_dropout: 0.0
+  target_mode: csi_only
+  predictor:
+    depth: 4
+    num_heads: 4
+    ffn_dim: 512
+    dropout: 0.0
+har_csi:
+  channels: 2048
+  time_steps: 300
+  patch_c: 256
+  patch_t: 30
+optim:
+  lr: 0.001
+  weight_decay: 0.05
+  warmup_epochs: 5
+  epochs: 60
+ema:
+  base_momentum: 0.996
+mask:
+  token_mask_rate: 0.5
+  rect_c: 2
+  rect_t: 3
+  link_dropout_prob: 0.3
+p1:
+  weight: 0.3
+  ramp_epochs: 5
+log:
+  save_dir: ./pc_checkpoints
+  save_every_epochs: 10
+_variant: v3 pure-CSI JEPA pretrain (scene_mode none) - none-arm pretrain counterpart
+  for D97e scaling-curve analysis

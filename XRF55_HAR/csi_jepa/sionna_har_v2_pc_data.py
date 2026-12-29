@@ -85,10 +85,22 @@ class SionnaHarV2PCSceneCorpus:
     def __init__(self, seq_dir=SEQ_DIR, win_dir=WIN_DIR, env_dir=ENV_DIR,
                  train_frac=0.85, seed=3407, split='prod',
                  include_test=False, max_prods=None,
-                 ant_mode='all', sc_mode='full', cache_dir=None):
+                 ant_mode='all', sc_mode='full', cache_dir=None,
+                 env_source='xyz', env_mat_dir=None, env_mat_stats=None):
         self.seq_dir, self.win_dir, self.env_dir = seq_dir, win_dir, env_dir
         self.ant_mode, self.sc_mode = ant_mode, sc_mode
         self.cache_dir = cache_dir
+        # D97e：预训侧材质/辐射列支持（mat6 = xyz+σ,ε,t；mat8 = +I_tx,I_rx，
+        # 取该房间第一个 baseline 实例坐标——预训近似）；附加列按训练集统计
+        # z-score（与下游同口径）
+        self.env_source = env_source
+        self.env_mat_dir = env_mat_dir
+        self._mat_norm = None
+        assert env_source in ('xyz', 'mat6', 'mat8'), env_source
+        if env_mat_stats:
+            with np.load(env_mat_stats) as f:
+                self._mat_norm = (f['mean'].astype(np.float32),
+                                  f['std'].astype(np.float32))
         # 几何（v3 4D：n_sub=256 / ula=4；v2 3D：128 / 1）——读首个生产 meta
         self.chver, self.n_sub, self.n_ant = 1, 128, 1
         try:
@@ -172,7 +184,41 @@ class SionnaHarV2PCSceneCorpus:
         return out
 
     def scene_env_points(self, scene_idx):
-        "房间 env_pc（xyz_fps 优先；实例级缓存）。"
+        "房间 env_pc（xyz_fps 优先；mat6/mat8 附加材质/辐射列并 z-score）。"
+        key = f'scene_idx:{scene_idx}'
+        if key in self._env_cache:
+            return self._env_cache[key]
+        if self.env_source in ('mat6', 'mat8'):
+            room = self.scenes[scene_idx]['room']
+            mp = os.path.join(self.env_mat_dir or
+                              os.path.join(ROOT, 'data',
+                                           'har_env_pc_mat_5g_aligned'),
+                              f'scene_{room}.npz')
+            with np.load(mp) as f:
+                pts = np.asarray(f['xyz_mat_fps'], dtype=np.float32)  # (M,6)
+            if self.env_source == 'mat8':
+                # I_tx/I_rx：房间第一个 baseline 实例的收发坐标（预训近似）
+                bp = os.path.join(os.path.dirname(self.seq_dir), 'baselines',
+                                  f'room{room}_L0.npz')
+                with np.load(bp) as f:
+                    tx, rx0 = np.asarray(f['tx']), np.asarray(f['rx'])[0]
+                R = 5.0
+                i_tx = np.where(np.hypot(pts[:, 0] - tx[0],
+                                         pts[:, 1] - tx[1]) <= R, tx[2], 0.0)
+                i_rx = np.where(np.hypot(pts[:, 0] - rx0[0],
+                                         pts[:, 1] - rx0[1]) <= R, rx0[2], 0.0)
+                pts = np.concatenate([pts, i_tx[:, None], i_rx[:, None]],
+                                     axis=1).astype(np.float32)      # (M,8)
+            if self._mat_norm is not None:
+                from csi_jepa.pointcloud import apply_feat_norm
+                mean, std = self._mat_norm
+                k = min(pts.shape[1] - 3, len(mean))
+                pts = pts.copy()
+                pts[:, 3] = np.log10(np.maximum(pts[:, 3], 1e-12))
+                pts[:, 3:] = np.clip((pts[:, 3:] - mean[:k]) / np.maximum(
+                    std[:k], 1e-6), -4.0, 4.0)
+            self._env_cache[key] = pts
+            return pts
         p = self.scenes[scene_idx]['env_path']
         if p not in self._env_cache:
             path = p

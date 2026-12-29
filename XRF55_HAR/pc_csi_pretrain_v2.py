@@ -135,7 +135,10 @@ def main():
         seed=cfg['seed'], include_test=bool(dc.get('include_test', False)),
         max_prods=args.limit_prods or None,
         ant_mode=dc.get('ant_mode', 'all'), sc_mode=dc.get('sc_mode', 'full'),
-        cache_dir=dc.get('cache_dir'))
+        cache_dir=dc.get('cache_dir'),
+        env_source=dc.get('env_source', 'xyz'),
+        env_mat_dir=dc.get('env_mat_dir'),
+        env_mat_stats=dc.get('env_mat_stats'))
     print(f'预训几何: chver={corpus.chver} n_sub={corpus.n_sub} '
           f'n_ant={corpus.n_ant} ant_mode={corpus.ant_mode} '
           f'sc_mode={corpus.sc_mode} '

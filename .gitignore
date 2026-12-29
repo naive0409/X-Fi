@@ -192,3 +192,9 @@ sionna_loc_dataset_v3
 XRF55_HAR/_*.sh
 
 XRF55_HAR/fm_checkpoints
+
+# results
+results_analysis/figs
+results_analysis/*.xlsx
+results_analysis/probs_cache
+

@@ -1,0 +1,678 @@
+{
+ "prod": {
+  "pc": {
+   "walk": {
+    "n": 280,
+    "none_acc": 0.5821428571428572,
+    "arm_acc": 0.6,
+    "delta_pp": 1.79,
+    "b_noneWrong_armRight": 44,
+    "c_noneRight_armWrong": 39,
+    "p_mcnemar": 0.66088,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "walk_slow": {
+    "n": 294,
+    "none_acc": 0.7414965986394558,
+    "arm_acc": 0.6938775510204082,
+    "delta_pp": -4.76,
+    "b_noneWrong_armRight": 23,
+    "c_noneRight_armWrong": 37,
+    "p_mcnemar": 0.09246,
+    "significant_0.05": false,
+    "direction": -1
+   },
+   "jog": {
+    "n": 280,
+    "none_acc": 0.7571428571428571,
+    "arm_acc": 0.7678571428571429,
+    "delta_pp": 1.07,
+    "b_noneWrong_armRight": 17,
+    "c_noneRight_armWrong": 14,
+    "p_mcnemar": 0.7201,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "stand_idle": {
+    "n": 259,
+    "none_acc": 0.8687258687258688,
+    "arm_acc": 0.8841698841698842,
+    "delta_pp": 1.54,
+    "b_noneWrong_armRight": 9,
+    "c_noneRight_armWrong": 5,
+    "p_mcnemar": 0.42395,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "wave": {
+    "n": 231,
+    "none_acc": 0.8658008658008658,
+    "arm_acc": 0.8571428571428571,
+    "delta_pp": -0.87,
+    "b_noneWrong_armRight": 19,
+    "c_noneRight_armWrong": 21,
+    "p_mcnemar": 0.87463,
+    "significant_0.05": false,
+    "direction": -1
+   },
+   "type_keyboard": {
+    "n": 266,
+    "none_acc": 0.7706766917293233,
+    "arm_acc": 0.7556390977443609,
+    "delta_pp": -1.5,
+    "b_noneWrong_armRight": 20,
+    "c_noneRight_armWrong": 24,
+    "p_mcnemar": 0.65159,
+    "significant_0.05": false,
+    "direction": -1
+   },
+   "sit_down": {
+    "n": 126,
+    "none_acc": 0.35714285714285715,
+    "arm_acc": 0.3412698412698413,
+    "delta_pp": -1.59,
+    "b_noneWrong_armRight": 18,
+    "c_noneRight_armWrong": 20,
+    "p_mcnemar": 0.87141,
+    "significant_0.05": false,
+    "direction": -1
+   },
+   "stand_up": {
+    "n": 329,
+    "none_acc": 0.49848024316109424,
+    "arm_acc": 0.5653495440729484,
+    "delta_pp": 6.69,
+    "b_noneWrong_armRight": 51,
+    "c_noneRight_armWrong": 29,
+    "p_mcnemar": 0.01832,
+    "significant_0.05": true,
+    "direction": 1
+   },
+   "fall": {
+    "n": 84,
+    "none_acc": 0.38095238095238093,
+    "arm_acc": 0.2976190476190476,
+    "delta_pp": -8.33,
+    "b_noneWrong_armRight": 9,
+    "c_noneRight_armWrong": 16,
+    "p_mcnemar": 0.22952,
+    "significant_0.05": false,
+    "direction": -1
+   },
+   "bend_pickup": {
+    "n": 287,
+    "none_acc": 0.5087108013937283,
+    "arm_acc": 0.5226480836236934,
+    "delta_pp": 1.39,
+    "b_noneWrong_armRight": 55,
+    "c_noneRight_armWrong": 51,
+    "p_mcnemar": 0.77092,
+    "significant_0.05": false,
+    "direction": 1
+   }
+  },
+  "pc+ctr(C5)": {
+   "walk": {
+    "n": 280,
+    "none_acc": 0.5821428571428572,
+    "arm_acc": 0.6107142857142858,
+    "delta_pp": 2.86,
+    "b_noneWrong_armRight": 43,
+    "c_noneRight_armWrong": 35,
+    "p_mcnemar": 0.42821,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "walk_slow": {
+    "n": 294,
+    "none_acc": 0.7414965986394558,
+    "arm_acc": 0.6870748299319728,
+    "delta_pp": -5.44,
+    "b_noneWrong_armRight": 15,
+    "c_noneRight_armWrong": 31,
+    "p_mcnemar": 0.0259,
+    "significant_0.05": true,
+    "direction": -1
+   },
+   "jog": {
+    "n": 280,
+    "none_acc": 0.7571428571428571,
+    "arm_acc": 0.7714285714285715,
+    "delta_pp": 1.43,
+    "b_noneWrong_armRight": 21,
+    "c_noneRight_armWrong": 17,
+    "p_mcnemar": 0.6271,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "stand_idle": {
+    "n": 259,
+    "none_acc": 0.8687258687258688,
+    "arm_acc": 0.8262548262548263,
+    "delta_pp": -4.25,
+    "b_noneWrong_armRight": 13,
+    "c_noneRight_armWrong": 24,
+    "p_mcnemar": 0.09887,
+    "significant_0.05": false,
+    "direction": -1
+   },
+   "wave": {
+    "n": 231,
+    "none_acc": 0.8658008658008658,
+    "arm_acc": 0.8917748917748918,
+    "delta_pp": 2.6,
+    "b_noneWrong_armRight": 18,
+    "c_noneRight_armWrong": 12,
+    "p_mcnemar": 0.36159,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "type_keyboard": {
+    "n": 266,
+    "none_acc": 0.7706766917293233,
+    "arm_acc": 0.7142857142857143,
+    "delta_pp": -5.64,
+    "b_noneWrong_armRight": 18,
+    "c_noneRight_armWrong": 33,
+    "p_mcnemar": 0.04887,
+    "significant_0.05": true,
+    "direction": -1
+   },
+   "sit_down": {
+    "n": 126,
+    "none_acc": 0.35714285714285715,
+    "arm_acc": 0.4444444444444444,
+    "delta_pp": 8.73,
+    "b_noneWrong_armRight": 25,
+    "c_noneRight_armWrong": 14,
+    "p_mcnemar": 0.10813,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "stand_up": {
+    "n": 329,
+    "none_acc": 0.49848024316109424,
+    "arm_acc": 0.6170212765957447,
+    "delta_pp": 11.85,
+    "b_noneWrong_armRight": 67,
+    "c_noneRight_armWrong": 28,
+    "p_mcnemar": 8e-05,
+    "significant_0.05": true,
+    "direction": 1
+   },
+   "fall": {
+    "n": 84,
+    "none_acc": 0.38095238095238093,
+    "arm_acc": 0.40476190476190477,
+    "delta_pp": 2.38,
+    "b_noneWrong_armRight": 14,
+    "c_noneRight_armWrong": 12,
+    "p_mcnemar": 0.84502,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "bend_pickup": {
+    "n": 287,
+    "none_acc": 0.5087108013937283,
+    "arm_acc": 0.554006968641115,
+    "delta_pp": 4.53,
+    "b_noneWrong_armRight": 55,
+    "c_noneRight_armWrong": 42,
+    "p_mcnemar": 0.22288,
+    "significant_0.05": false,
+    "direction": 1
+   }
+  },
+  "mat8": {
+   "walk": {
+    "n": 280,
+    "none_acc": 0.5821428571428572,
+    "arm_acc": 0.6642857142857143,
+    "delta_pp": 8.21,
+    "b_noneWrong_armRight": 52,
+    "c_noneRight_armWrong": 29,
+    "p_mcnemar": 0.014,
+    "significant_0.05": true,
+    "direction": 1
+   },
+   "walk_slow": {
+    "n": 294,
+    "none_acc": 0.7414965986394558,
+    "arm_acc": 0.6666666666666666,
+    "delta_pp": -7.48,
+    "b_noneWrong_armRight": 21,
+    "c_noneRight_armWrong": 43,
+    "p_mcnemar": 0.00815,
+    "significant_0.05": true,
+    "direction": -1
+   },
+   "jog": {
+    "n": 280,
+    "none_acc": 0.7571428571428571,
+    "arm_acc": 0.8071428571428572,
+    "delta_pp": 5.0,
+    "b_noneWrong_armRight": 28,
+    "c_noneRight_armWrong": 14,
+    "p_mcnemar": 0.04356,
+    "significant_0.05": true,
+    "direction": 1
+   },
+   "stand_idle": {
+    "n": 259,
+    "none_acc": 0.8687258687258688,
+    "arm_acc": 0.8803088803088803,
+    "delta_pp": 1.16,
+    "b_noneWrong_armRight": 14,
+    "c_noneRight_armWrong": 11,
+    "p_mcnemar": 0.69004,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "wave": {
+    "n": 231,
+    "none_acc": 0.8658008658008658,
+    "arm_acc": 0.8874458874458875,
+    "delta_pp": 2.16,
+    "b_noneWrong_armRight": 18,
+    "c_noneRight_armWrong": 13,
+    "p_mcnemar": 0.47313,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "type_keyboard": {
+    "n": 266,
+    "none_acc": 0.7706766917293233,
+    "arm_acc": 0.7857142857142857,
+    "delta_pp": 1.5,
+    "b_noneWrong_armRight": 22,
+    "c_noneRight_armWrong": 18,
+    "p_mcnemar": 0.63583,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "sit_down": {
+    "n": 126,
+    "none_acc": 0.35714285714285715,
+    "arm_acc": 0.38095238095238093,
+    "delta_pp": 2.38,
+    "b_noneWrong_armRight": 20,
+    "c_noneRight_armWrong": 17,
+    "p_mcnemar": 0.74283,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "stand_up": {
+    "n": 329,
+    "none_acc": 0.49848024316109424,
+    "arm_acc": 0.6291793313069909,
+    "delta_pp": 13.07,
+    "b_noneWrong_armRight": 84,
+    "c_noneRight_armWrong": 41,
+    "p_mcnemar": 0.00015,
+    "significant_0.05": true,
+    "direction": 1
+   },
+   "fall": {
+    "n": 84,
+    "none_acc": 0.38095238095238093,
+    "arm_acc": 0.47619047619047616,
+    "delta_pp": 9.52,
+    "b_noneWrong_armRight": 22,
+    "c_noneRight_armWrong": 14,
+    "p_mcnemar": 0.24298,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "bend_pickup": {
+    "n": 287,
+    "none_acc": 0.5087108013937283,
+    "arm_acc": 0.5296167247386759,
+    "delta_pp": 2.09,
+    "b_noneWrong_armRight": 51,
+    "c_noneRight_armWrong": 45,
+    "p_mcnemar": 0.61007,
+    "significant_0.05": false,
+    "direction": 1
+   }
+  }
+ },
+ "room": {
+  "pc": {
+   "walk": {
+    "n": 462,
+    "none_acc": 0.5541125541125541,
+    "arm_acc": 0.5995670995670995,
+    "delta_pp": 4.55,
+    "b_noneWrong_armRight": 92,
+    "c_noneRight_armWrong": 71,
+    "p_mcnemar": 0.11695,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "walk_slow": {
+    "n": 378,
+    "none_acc": 0.6296296296296297,
+    "arm_acc": 0.6693121693121693,
+    "delta_pp": 3.97,
+    "b_noneWrong_armRight": 57,
+    "c_noneRight_armWrong": 42,
+    "p_mcnemar": 0.15907,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "jog": {
+    "n": 378,
+    "none_acc": 0.7962962962962963,
+    "arm_acc": 0.8465608465608465,
+    "delta_pp": 5.03,
+    "b_noneWrong_armRight": 45,
+    "c_noneRight_armWrong": 26,
+    "p_mcnemar": 0.03193,
+    "significant_0.05": true,
+    "direction": 1
+   },
+   "stand_idle": {
+    "n": 455,
+    "none_acc": 0.9208791208791208,
+    "arm_acc": 0.9252747252747253,
+    "delta_pp": 0.44,
+    "b_noneWrong_armRight": 19,
+    "c_noneRight_armWrong": 17,
+    "p_mcnemar": 0.86794,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "wave": {
+    "n": 455,
+    "none_acc": 0.8307692307692308,
+    "arm_acc": 0.8747252747252747,
+    "delta_pp": 4.4,
+    "b_noneWrong_armRight": 41,
+    "c_noneRight_armWrong": 21,
+    "p_mcnemar": 0.01513,
+    "significant_0.05": true,
+    "direction": 1
+   },
+   "type_keyboard": {
+    "n": 350,
+    "none_acc": 0.8085714285714286,
+    "arm_acc": 0.8257142857142857,
+    "delta_pp": 1.71,
+    "b_noneWrong_armRight": 35,
+    "c_noneRight_armWrong": 29,
+    "p_mcnemar": 0.53231,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "sit_down": {
+    "n": 198,
+    "none_acc": 0.29292929292929293,
+    "arm_acc": 0.4292929292929293,
+    "delta_pp": 13.64,
+    "b_noneWrong_armRight": 42,
+    "c_noneRight_armWrong": 15,
+    "p_mcnemar": 0.00046,
+    "significant_0.05": true,
+    "direction": 1
+   },
+   "stand_up": {
+    "n": 432,
+    "none_acc": 0.5509259259259259,
+    "arm_acc": 0.5300925925925926,
+    "delta_pp": -2.08,
+    "b_noneWrong_armRight": 70,
+    "c_noneRight_armWrong": 79,
+    "p_mcnemar": 0.51236,
+    "significant_0.05": false,
+    "direction": -1
+   },
+   "fall": {
+    "n": 103,
+    "none_acc": 0.3883495145631068,
+    "arm_acc": 0.4077669902912621,
+    "delta_pp": 1.94,
+    "b_noneWrong_armRight": 18,
+    "c_noneRight_armWrong": 16,
+    "p_mcnemar": 0.86417,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "bend_pickup": {
+    "n": 371,
+    "none_acc": 0.4474393530997305,
+    "arm_acc": 0.40700808625336926,
+    "delta_pp": -4.04,
+    "b_noneWrong_armRight": 48,
+    "c_noneRight_armWrong": 63,
+    "p_mcnemar": 0.18366,
+    "significant_0.05": false,
+    "direction": -1
+   }
+  },
+  "pc+ctr(C5)": {
+   "walk": {
+    "n": 462,
+    "none_acc": 0.5541125541125541,
+    "arm_acc": 0.5757575757575758,
+    "delta_pp": 2.16,
+    "b_noneWrong_armRight": 81,
+    "c_noneRight_armWrong": 71,
+    "p_mcnemar": 0.46551,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "walk_slow": {
+    "n": 378,
+    "none_acc": 0.6296296296296297,
+    "arm_acc": 0.671957671957672,
+    "delta_pp": 4.23,
+    "b_noneWrong_armRight": 55,
+    "c_noneRight_armWrong": 39,
+    "p_mcnemar": 0.12137,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "jog": {
+    "n": 378,
+    "none_acc": 0.7962962962962963,
+    "arm_acc": 0.798941798941799,
+    "delta_pp": 0.26,
+    "b_noneWrong_armRight": 46,
+    "c_noneRight_armWrong": 45,
+    "p_mcnemar": 1.0,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "stand_idle": {
+    "n": 455,
+    "none_acc": 0.9208791208791208,
+    "arm_acc": 0.8747252747252747,
+    "delta_pp": -4.62,
+    "b_noneWrong_armRight": 12,
+    "c_noneRight_armWrong": 33,
+    "p_mcnemar": 0.00246,
+    "significant_0.05": true,
+    "direction": -1
+   },
+   "wave": {
+    "n": 455,
+    "none_acc": 0.8307692307692308,
+    "arm_acc": 0.8373626373626374,
+    "delta_pp": 0.66,
+    "b_noneWrong_armRight": 41,
+    "c_noneRight_armWrong": 38,
+    "p_mcnemar": 0.82214,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "type_keyboard": {
+    "n": 350,
+    "none_acc": 0.8085714285714286,
+    "arm_acc": 0.8171428571428572,
+    "delta_pp": 0.86,
+    "b_noneWrong_armRight": 33,
+    "c_noneRight_armWrong": 30,
+    "p_mcnemar": 0.80131,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "sit_down": {
+    "n": 198,
+    "none_acc": 0.29292929292929293,
+    "arm_acc": 0.40404040404040403,
+    "delta_pp": 11.11,
+    "b_noneWrong_armRight": 40,
+    "c_noneRight_armWrong": 18,
+    "p_mcnemar": 0.00535,
+    "significant_0.05": true,
+    "direction": 1
+   },
+   "stand_up": {
+    "n": 432,
+    "none_acc": 0.5509259259259259,
+    "arm_acc": 0.6157407407407407,
+    "delta_pp": 6.48,
+    "b_noneWrong_armRight": 76,
+    "c_noneRight_armWrong": 48,
+    "p_mcnemar": 0.01498,
+    "significant_0.05": true,
+    "direction": 1
+   },
+   "fall": {
+    "n": 103,
+    "none_acc": 0.3883495145631068,
+    "arm_acc": 0.4368932038834951,
+    "delta_pp": 4.85,
+    "b_noneWrong_armRight": 18,
+    "c_noneRight_armWrong": 13,
+    "p_mcnemar": 0.47313,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "bend_pickup": {
+    "n": 371,
+    "none_acc": 0.4474393530997305,
+    "arm_acc": 0.42048517520215634,
+    "delta_pp": -2.7,
+    "b_noneWrong_armRight": 45,
+    "c_noneRight_armWrong": 55,
+    "p_mcnemar": 0.3682,
+    "significant_0.05": false,
+    "direction": -1
+   }
+  },
+  "mat8": {
+   "walk": {
+    "n": 462,
+    "none_acc": 0.5541125541125541,
+    "arm_acc": 0.5844155844155844,
+    "delta_pp": 3.03,
+    "b_noneWrong_armRight": 86,
+    "c_noneRight_armWrong": 72,
+    "p_mcnemar": 0.30102,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "walk_slow": {
+    "n": 378,
+    "none_acc": 0.6296296296296297,
+    "arm_acc": 0.6428571428571429,
+    "delta_pp": 1.32,
+    "b_noneWrong_armRight": 47,
+    "c_noneRight_armWrong": 42,
+    "p_mcnemar": 0.67181,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "jog": {
+    "n": 378,
+    "none_acc": 0.7962962962962963,
+    "arm_acc": 0.7962962962962963,
+    "delta_pp": 0.0,
+    "b_noneWrong_armRight": 36,
+    "c_noneRight_armWrong": 36,
+    "p_mcnemar": 1.0,
+    "significant_0.05": false,
+    "direction": 0
+   },
+   "stand_idle": {
+    "n": 455,
+    "none_acc": 0.9208791208791208,
+    "arm_acc": 0.9010989010989011,
+    "delta_pp": -1.98,
+    "b_noneWrong_armRight": 17,
+    "c_noneRight_armWrong": 26,
+    "p_mcnemar": 0.22205,
+    "significant_0.05": false,
+    "direction": -1
+   },
+   "wave": {
+    "n": 455,
+    "none_acc": 0.8307692307692308,
+    "arm_acc": 0.8505494505494505,
+    "delta_pp": 1.98,
+    "b_noneWrong_armRight": 47,
+    "c_noneRight_armWrong": 38,
+    "p_mcnemar": 0.38567,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "type_keyboard": {
+    "n": 350,
+    "none_acc": 0.8085714285714286,
+    "arm_acc": 0.8342857142857143,
+    "delta_pp": 2.57,
+    "b_noneWrong_armRight": 37,
+    "c_noneRight_armWrong": 28,
+    "p_mcnemar": 0.32108,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "sit_down": {
+    "n": 198,
+    "none_acc": 0.29292929292929293,
+    "arm_acc": 0.4444444444444444,
+    "delta_pp": 15.15,
+    "b_noneWrong_armRight": 49,
+    "c_noneRight_armWrong": 19,
+    "p_mcnemar": 0.00036,
+    "significant_0.05": true,
+    "direction": 1
+   },
+   "stand_up": {
+    "n": 432,
+    "none_acc": 0.5509259259259259,
+    "arm_acc": 0.5787037037037037,
+    "delta_pp": 2.78,
+    "b_noneWrong_armRight": 76,
+    "c_noneRight_armWrong": 64,
+    "p_mcnemar": 0.35258,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "fall": {
+    "n": 103,
+    "none_acc": 0.3883495145631068,
+    "arm_acc": 0.39805825242718446,
+    "delta_pp": 0.97,
+    "b_noneWrong_armRight": 20,
+    "c_noneRight_armWrong": 19,
+    "p_mcnemar": 1.0,
+    "significant_0.05": false,
+    "direction": 1
+   },
+   "bend_pickup": {
+    "n": 371,
+    "none_acc": 0.4474393530997305,
+    "arm_acc": 0.431266846361186,
+    "delta_pp": -1.62,
+    "b_noneWrong_armRight": 51,
+    "c_noneRight_armWrong": 57,
+    "p_mcnemar": 0.63063,
+    "significant_0.05": false,
+    "direction": -1
+   }
+  }
+ }
+}

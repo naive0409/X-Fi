@@ -167,10 +167,12 @@ _ENV_CACHE = {}
 
 
 def corpus_env(corpus, scene_idx):
-    "房间点云缓存（下标 = scenario id）。"
-    if scene_idx not in _ENV_CACHE:
-        _ENV_CACHE[scene_idx] = corpus.scene_env_points(scene_idx)
-    return _ENV_CACHE[scene_idx]
+    "房间点云缓存（键 = (语料实例, scenario id)——D96c：语料可按臂换 env_source，"
+    "点云维度不同，缓存键必须随语料实例变化）。"
+    key = (id(corpus), scene_idx)
+    if key not in _ENV_CACHE:
+        _ENV_CACHE[key] = corpus.scene_env_points(scene_idx)
+    return _ENV_CACHE[key]
 
 
 def scene_tokens_for(encoder, provider, corpus, batch, device, perm=None):

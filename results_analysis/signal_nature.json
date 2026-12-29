@@ -1,0 +1,164 @@
+{
+ "prod": {
+  "per_class": {
+   "walk": {
+    "motion": 0.00035823195984059045,
+    "pert": 0.0014719895097874917,
+    "occl_peak_mean": 5.191663646752489,
+    "occl_norm_entropy": 0.4595047779486021
+   },
+   "walk_slow": {
+    "motion": 0.00021637768418722957,
+    "pert": 0.0013343786365937523,
+    "occl_peak_mean": 4.471677738156937,
+    "occl_norm_entropy": 0.5773946471553094
+   },
+   "jog": {
+    "motion": 0.00043233434158277567,
+    "pert": 0.001197854277634049,
+    "occl_peak_mean": 3.6871434759902026,
+    "occl_norm_entropy": 0.6905524686330115
+   },
+   "stand_idle": {
+    "motion": 1.0846825925225043e-05,
+    "pert": 0.0014181639890525834,
+    "occl_peak_mean": 5.184052968939337,
+    "occl_norm_entropy": 0.18828538601247327
+   },
+   "wave": {
+    "motion": 0.00013485408088189068,
+    "pert": 0.0015980995288765731,
+    "occl_peak_mean": 5.378513823201109,
+    "occl_norm_entropy": 0.4948202609338914
+   },
+   "type_keyboard": {
+    "motion": 7.070998235303021e-05,
+    "pert": 0.0015088904186174664,
+    "occl_peak_mean": 4.435612446487969,
+    "occl_norm_entropy": 0.5741953704662375
+   },
+   "sit_down": {
+    "motion": 0.00021348266288589638,
+    "pert": 0.0016099843572967183,
+    "occl_peak_mean": 3.2421966053320483,
+    "occl_norm_entropy": 0.698448968261912
+   },
+   "stand_up": {
+    "motion": 7.207470049085596e-05,
+    "pert": 0.0013919611252064866,
+    "occl_peak_mean": 4.068422686434182,
+    "occl_norm_entropy": 0.6373021777574169
+   },
+   "fall": {
+    "motion": 0.000257172524903754,
+    "pert": 0.0011687682821087439,
+    "occl_peak_mean": 3.9462207538080856,
+    "occl_norm_entropy": 0.6187916528442081
+   },
+   "bend_pickup": {
+    "motion": 8.064287133331436e-05,
+    "pert": 0.0011780489342531873,
+    "occl_peak_mean": 5.092164366589928,
+    "occl_norm_entropy": 0.48322490780000105
+   }
+  }
+ },
+ "room": {
+  "per_class": {
+   "walk": {
+    "motion": 0.00037273528911785657,
+    "pert": 0.001507358861346923,
+    "occl_peak_mean": 5.5598228783630255,
+    "occl_norm_entropy": 0.39870551630089024
+   },
+   "walk_slow": {
+    "motion": 0.00022724899687601326,
+    "pert": 0.0015519554979467696,
+    "occl_peak_mean": 4.870281258433441,
+    "occl_norm_entropy": 0.5178673144990082
+   },
+   "jog": {
+    "motion": 0.0004665947810627542,
+    "pert": 0.0013557924911392052,
+    "occl_peak_mean": 4.332129530449382,
+    "occl_norm_entropy": 0.5965951949520095
+   },
+   "stand_idle": {
+    "motion": 1.3310196962785476e-05,
+    "pert": 0.0022031232918564695,
+    "occl_peak_mean": 5.736914279112807,
+    "occl_norm_entropy": 0.2797914485082089
+   },
+   "wave": {
+    "motion": 0.00014652684841456613,
+    "pert": 0.0016973078007069785,
+    "occl_peak_mean": 4.732166767654268,
+    "occl_norm_entropy": 0.5809246421125787
+   },
+   "type_keyboard": {
+    "motion": 6.589654359101716e-05,
+    "pert": 0.0015630185734742653,
+    "occl_peak_mean": 4.323293306105234,
+    "occl_norm_entropy": 0.588551074178873
+   },
+   "sit_down": {
+    "motion": 0.0001661039266642694,
+    "pert": 0.0012784192320699482,
+    "occl_peak_mean": 3.4373158560533117,
+    "occl_norm_entropy": 0.6998019327746668
+   },
+   "stand_up": {
+    "motion": 6.669983207109033e-05,
+    "pert": 0.0012682506793057701,
+    "occl_peak_mean": 4.5119703557320845,
+    "occl_norm_entropy": 0.5466973186229432
+   },
+   "fall": {
+    "motion": 0.0002347085226097741,
+    "pert": 0.0010827872067116695,
+    "occl_peak_mean": 3.565980585816058,
+    "occl_norm_entropy": 0.6827644713542095
+   },
+   "bend_pickup": {
+    "motion": 9.290932352248909e-05,
+    "pert": 0.0012883980968450323,
+    "occl_peak_mean": 4.727888626805986,
+    "occl_norm_entropy": 0.5118550408147368
+   }
+  }
+ },
+ "spearman_vs_meandelta": {
+  "prod.motion": {
+   "rho": -0.03,
+   "p": 0.9338
+  },
+  "prod.pert": {
+   "rho": 0.297,
+   "p": 0.4047
+  },
+  "prod.occl_peak_mean": {
+   "rho": -0.37,
+   "p": 0.2931
+  },
+  "prod.occl_norm_entropy": {
+   "rho": 0.527,
+   "p": 0.1173
+  },
+  "room.motion": {
+   "rho": 0.127,
+   "p": 0.7261
+  },
+  "room.pert": {
+   "rho": -0.515,
+   "p": 0.1276
+  },
+  "room.occl_peak_mean": {
+   "rho": -0.648,
+   "p": 0.0425
+  },
+  "room.occl_norm_entropy": {
+   "rho": 0.661,
+   "p": 0.0376
+  }
+ }
+}
