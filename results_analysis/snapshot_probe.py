@@ -20,7 +20,7 @@ import subprocess
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 RUNS = os.path.join(ROOT, 'XRF55_HAR', 'har_eval_results')
-PY = sys.executable
+PY = '/home/ubuntu/users/wr/miniconda3/envs/xfi/bin/python'
 CFG = 'configs/sionna_har_v3_raw_rx7_recipe_matched.yaml'
 RMS = '../data/har_env_pc_mat_stats_room.npz'
 

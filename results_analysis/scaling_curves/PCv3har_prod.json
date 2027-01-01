@@ -1,0 +1,50 @@
+{
+ "pretrain_dir": "pc_checkpoints/PC_v3har",
+ "split": "prod",
+ "scene_mode": "pc",
+ "env_source": null,
+ "rows": [
+  {
+   "epoch": 10,
+   "ssl_val_loss": 0.004632,
+   "acc": 0.2959770114942529,
+   "macro": 0.25396994385949323,
+   "snapshot": "epoch_010.pth"
+  },
+  {
+   "epoch": 20,
+   "ssl_val_loss": 0.016843,
+   "acc": 0.3427750410509031,
+   "macro": 0.29899170907030137,
+   "snapshot": "epoch_020.pth"
+  },
+  {
+   "epoch": 30,
+   "ssl_val_loss": 0.014698,
+   "acc": 0.3497536945812808,
+   "macro": 0.30586845762523995,
+   "snapshot": "epoch_030.pth"
+  },
+  {
+   "epoch": 40,
+   "ssl_val_loss": 0.010778,
+   "acc": 0.37192118226600984,
+   "macro": 0.3264171575510932,
+   "snapshot": "epoch_040.pth"
+  },
+  {
+   "epoch": 50,
+   "ssl_val_loss": 0.008556,
+   "acc": 0.3784893267651888,
+   "macro": 0.33244056183398574,
+   "snapshot": "epoch_050.pth"
+  },
+  {
+   "epoch": 60,
+   "ssl_val_loss": 0.006873,
+   "acc": 0.3739737274220033,
+   "macro": 0.32838838848248075,
+   "snapshot": "epoch_060.pth"
+  }
+ ]
+}

@@ -219,3 +219,63 @@ valCE（记忆探针）区分过拟合程度；ctr×强环境列组合的"低 va
 - `snapshot_probe.py`：预训 run 的 epoch_*.pth 快照枚举 → 逐快照下游 har_probe（matched probe 配方）→ 与 train_log 的 SSL val_loss 配对 → `scaling_curves/{tag}_{split}.json`（标度曲线）。
 
 **现状**：none 臂（PC_v3har_none）与 mat8 臂（PC_v3har_mat8）预训需新跑（各 ~2h）；**pc 臂预训 = PC_v3har 已完成且快照齐全**——标度曲线立即可做。probe 配方 = matched probe（冻结 encoder + 新头 20ep）。
+
+## 十二、D97e 标度曲线首批结果：SSL loss 与下游性能解耦（2026-12-30）
+
+**数据**：PC_v3har（pc 条件化 JEPA 预训 60ep，6 快照）× 下游 probe（冻结 encoder + 线性头 20ep，prod）；配对自 train_log.csv 的 SSL val loss / val explained variance。
+
+| 预训 ep | SSL val loss | val ev | probe acc | probe macro |
+|--:|--:|--:|--:|--:|
+| 10 | **0.0046（全场最低）** | 0.9960 | 0.2960 | 0.2540 |
+| 20 | 0.0168 | 0.9912 | 0.3428 | 0.2990 |
+| 30 | 0.0147 | 0.9940 | 0.3498 | 0.3059 |
+| 40 | 0.0108 | 0.9959 | 0.3719 | 0.3264 |
+| 50 | 0.0086 | 0.9968 | **0.3785** | 0.3324 |
+| 60 | 0.0069 | **0.9975** | 0.3740 | 0.3284 |
+
+**发现：SSL loss 与下游 probe 性能在 JEPA 预训内解耦**——Spearman(SSL val loss, probe acc) = **−0.086（p=0.87，无相关）**；SSL val loss 非单调（ep10 反而是全场最低点），而 probe acc 随预训 epoch 单调升至饱和（ep50 后平台）。这一解耦是 SSL 文献的已知现象：JEPA 的 val SmoothL1 度量"潜空间预测残差"，训练后期 EMA 目标表征自身在演化（ztgt_std 增大、潜空间展宽），loss 数值上升不代表表征变差；val explained variance（0.996→0.9975 单调）与 probe acc（单调升）才是同向的配对轴。
+
+**修正标度曲线设计**：
+1. L2 标度曲线的 x 轴**不能用 SSL val loss**，应使用预训 epoch（预算代理）或 val explained variance；
+2. "SSL loss 低 = 下游好"的直觉在我们的 JEPA 设置里不成立——快照选择应基于下游 probe 评估（本批 ep50/60 为最佳初始化，probe 0.379/0.374 饱和）；
+3. 跨臂/跨预训的 SSL loss **绝对值不可比**（潜空间几何不同，pc 臂 ep60 0.0069 vs none 臂 ep60 0.0195，量级差异来自分支与目标演化）——SSL loss 只能作**同 run 内**的趋势参考。
+
+（图：`figs/fig_scaling_curve_pc.png`；数据：`figs/scaling_pc.json`；GPU0 的 noneDown 探针批次仍在运行。）
+
+### 12.1 SSL loss 的 train/val/test 三口径（`ssl_loss_tvt.py` → `ssl_loss_tvt/PCv3har.json`）
+
+PC_v3har 的 SSL 损失在 train/val/test 三个窗口集上**几乎相等且同步下降**（无泛化鸿沟）：
+ep60 train 0.0236 ≈ val 0.0248 ≈ test 0.0241（所有 set 的 ev 均 >0.995）。这意味着：
+1. JEPA 预训在 train 生产上**没有对 SSL 目标本身过拟合**（train/val/test SSL loss 无分离）；
+2. **SSL loss 与下游 probe acc 的解耦**不是因为 SSL 目标过拟合，而是因为**潜空间 SmoothL1 与分类迁移能力本就不单调对应**——ep10 的 SSL val loss 最低但 probe 只有 0.296，ep50 的 SSL loss 更高但 probe 0.379 更好；
+3. **正确做法**：衡量表征质量应使用 val explained variance（单调 0.996→0.9975）或直接用下游 probe 评估——不要用 SSL loss 数值来预判下游效果。
+
+### 12.2 CE loss 的 train/val/test 口径
+
+- **CE train**：tensorboard `Loss/train` 最后 epoch 值（各 run events 已有，如 HAR96_none 0.59）；
+- **CE val（记忆探针）**：训练窗分层 10% 子样事后 CE——**样本曾参与训练**，度量记忆程度（越低=记忆越重）；
+- **CE test**：真测试集 CE。
+三者已录入 `taxonomy_results.json`（ce/val_ce 字段）并在 xlsx `Loss与性能` sheet 呈现。
+
+## 十三、定位任务的 loss 与性能关系（2026-12-30；`loc_loss_tvt.py` + `make_loc_xlsx.py`）
+
+对 11 个 LOCv3 定位 run（场景划分 none/pc/onehot/mat6/mat7/mat7·s2 + interp none/pc/onehot/mat6/mat7，均 fp_scratch 20ep）补齐 loss 口径并分析与定位误差的关系。**协议注意**：定位下游（`pc_csi_downstream_fp.py`）训练期只逐 epoch 记录 train loss（SmoothL1 β=1m，tfevents），无 val 划分、中间 epoch 无 checkpoint——末端 train 子样（逐场景 5% 分层）/test loss 由 `last.pth` 事后重评；重评 mean_err 与 results.json 记录值差 ≤0.0000m（重建可信）。
+
+**核心发现**（详见 `定位loss与性能关系.xlsx`，图 `figs/fig_loc_curves.png`、`figs/fig_loc_loss_err.png`；数据 `loc_loss_tvt.json`）：
+
+1. **train 曲线两形态**：none 臂（两种划分）train loss 卡 ~2.0 平台（无场景身份→无法记忆，只能学"平均房间"先验）；条件化臂 train loss 降至 0.02 量级（逐场景记忆）。且条件化臂 epoch1 loss（0.79–1.57）已远低于 none（2.11）——场景 token 从第一步就是可回归捷径。
+2. **记忆≠泛化**：场景划分组记忆臂 test loss 分化巨大（mat7·s2 1.47 vs mat6 2.37）；pc/onehot/mat6 记忆彻底但未见场景失效（test 2.15–2.37，甚至差于 none 2.11）。只有 mat7（含 I_tx）既记忆又泛化（test loss 1.47/1.50，err 2.98/3.01m，种子间稳定）。
+3. **泛化鸿沟**：场景划分组条件化臂鸿沟 ~2.2（train≈0，test≈2.2+）；interp 组条件化臂 train≈test（鸿沟 ~0.15，同场景时序外推=插值）；interp none 两口径同高（1.97/2.15）——失败在绝对性能而非泛化。
+4. **SmoothL1 与定位误差强单调对应**：跨臂 Spearman ρ=1.000（Pearson 0.9997）；臂内逐场景 loss↔误差 ρ≈0.98–1.00（200/999 场景）——任务 loss 是"性能同义"的监控量（可早停/诊断难场景），与 HAR 侧 JEPA SSL loss↔acc 的解耦（§12）形成鲜明对照。
+5. mat7 的 I_tx（Tx 辐射锚点）是两种划分下唯一稳健的环境增益源——与 HAR 侧 pc_tx 结论一致。
+
+### 12.3 noneDown 探针补齐 + SSL test loss（none 快照重评）——SSL loss 是反向指标（2026-12-30）
+
+补齐 GPU0 的 SC_PCv3har_none_ep*（none 预训 6 快照 × matched 配方探针，scene_mode=none）与 none 预训快照的 SSL train/val/test 重评（`ssl_loss_tvt/PCv3har_none.json`），并入库 `har_loss_curves.json` / `SSL与CE_loss_性能关系.xlsx`（重制版含逐 epoch 曲线表 + 4 张 log 坐标图 + 过拟合臂剔除）：
+
+1. **none 预训探针整体高于 pc 预训**（best 0.412 vs 0.378，同配方同种子；两组各自配 scene_mode）——pc 条件化 JEPA 预训在 probe-only 迁移上无优势甚至略负（单预训 run 对比）。D95/D97 的条件化正增益应主要归因于**下游端**环境条件化（pc_tx/mat7 环境臂），而非 pc 预训编码器本身。
+2. **SSL loss 与迁移 acc 反向**：none 预训 SSL test loss 随 epoch 单调上升（0.0102→0.0195）而 probe acc 单调上升（0.338→0.412），Spearman ρ=**+0.899（p=0.015）**——loss 高者 acc 高；pc 预训 ρ=+0.486（p=0.33，非单调不显著）。机理：后期 EMA 目标表征演化（ztgt_std 增大）抬升 SmoothL1 数值，不代表表征变差。**不可用 SSL loss 选快照**（两预训 loss 同量级，连条件化与否都区分不了）。
+3. **过拟合臂剔除规则**（表内保留、画图/统计剔除）：CE test ≥ 1.2 → prod 剔除 A_onehot/B_ctr05/B_mat8_ctr/B_gnn_ctr/B_pctx_ctr，room 剔除 A_onehot/B_mat8_ctr/B_pctx_ctr。剔除后 CE test ↔ acc：prod ρ=−0.459（p=0.074，n=16）、room ρ=−0.393（p=0.15，n=15）——方向正确（loss 低 acc 高）但受类别不平衡影响仍不强。
+4. **CE train 逐 epoch 曲线**（tfevents 合并；HAR95aug 无日志缺失）显示三类形态：正常臂 0.53→0.3-0.5 缓降；记忆臂快速跌破 0.1-0.2（"记忆拐点"，与 train CE << test CE 一致）；C5 对比臂 train 口径含 InfoNCE 项不可比。
+
+（图：`figs/fig_har_ssl_curves.png`、`fig_har_ssl_decouple.png`、`fig_har_ce_scatter.png`、`fig_har_ce_curves.png`；曲线数据 `har_loss_curves.json`。）

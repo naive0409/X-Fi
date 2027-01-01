@@ -381,6 +381,9 @@ def main():
                         help='α-1：使用前 n_rx 个 RX（缺省取 config data.n_rx_used / 2；'
                              '4/7 需 rx07_cache）')
     parser.add_argument('--epochs', type=int, default=None)
+    parser.add_argument('--seed', type=int, default=None,
+                        help='覆盖 config seed（划分+初始化+数据序一起变；'
+                             'snapshot_probe 等外部驱动用）')
     parser.add_argument('--train-seed', type=int, default=None,
                         help='训练随机种子（初始化/shuffle/增强/dropout）；缺省='
                              'config seed。划分始终由 config seed 决定 → 可固定'
@@ -413,6 +416,8 @@ def main():
     device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
     print(f'Available downstream resources: {device}; task = {args.task}; '
           f'method = {args.method}')
+    if args.seed is not None:
+        cfg['seed'] = int(args.seed)               # D97e：外部驱动覆盖（划分同变）
     train_seed = int(args.train_seed if args.train_seed is not None
                      else cfg.get('train_seed', cfg['seed']))
     torch.manual_seed(train_seed)

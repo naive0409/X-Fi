@@ -129,6 +129,7 @@ def main():
 
     # ---- 语料（生产级 85/15；预训语料 = train 生产，include_test 显式披露）
     dc = cfg['data']
+    env_source = dc.get('env_source', 'xyz')
     corpus = SionnaHarV2PCSceneCorpus(
         seq_dir=dc.get('seq_dir'), win_dir=dc.get('win_dir'),
         env_dir=dc.get('env_dir'), train_frac=dc.get('train_frac', 0.85),
@@ -136,7 +137,7 @@ def main():
         max_prods=args.limit_prods or None,
         ant_mode=dc.get('ant_mode', 'all'), sc_mode=dc.get('sc_mode', 'full'),
         cache_dir=dc.get('cache_dir'),
-        env_source=dc.get('env_source', 'xyz'),
+        env_source=env_source,
         env_mat_dir=dc.get('env_mat_dir'),
         env_mat_stats=dc.get('env_mat_stats'))
     print(f'预训几何: chver={corpus.chver} n_sub={corpus.n_sub} '
@@ -186,7 +187,9 @@ def main():
                      csi_time_steps=int(hcg['time_steps']),
                      csi_patch_c=int(hcg['patch_c']),
                      csi_patch_t=int(hcg['patch_t']),
-                     geo_dropout=float(mcg.get('geo_dropout', 0.0))).to(device)
+                     geo_dropout=float(mcg.get('geo_dropout', 0.0)),
+                     pc_in_dim={'xyz': 3, 'mat6': 6, 'mat8': 8}.get(
+                         env_source, 3)).to(device)
     ema_view = model.csi_only_view()
     ema = CSIEMATargetEncoder(ema_view, base_momentum=cfg['ema']
                               ['base_momentum']).to(device)
