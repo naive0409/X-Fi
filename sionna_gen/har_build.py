@@ -1091,9 +1091,10 @@ def phase_baselines(cfg, limit=None, shard=None):
           f'耗时 {(time.perf_counter() - t_all) / 60:.0f} min', flush=True)
 
 
-def phase_produce(cfg, worker=None, limit=None, verbose=True):
-    "生产阶段：worker 取 plan.json 中分配给自己的生产（断点续跑）。"
-    plan_path = os.path.join(cfg.out_root, 'plan.json')
+def phase_produce(cfg, worker=None, limit=None, verbose=True, plan_path=None):
+    "生产阶段：worker 取 plan（缺省 out_root/plan.json，可用 --plan-path 指定"
+    "增量计划如 plan_supp.json）中分配给自己的生产（断点续跑）。"
+    plan_path = plan_path or os.path.join(cfg.out_root, 'plan.json')
     if not os.path.exists(plan_path):
         raise SystemExit('先运行 --plan 生成 plan.json（含 LPT worker 分配）')
     with open(plan_path) as f:
@@ -1164,6 +1165,9 @@ def main():
     ap.add_argument('--baselines-shard', default=None, metavar='K/N',
                     help='基线分片并行（K/N：第 K 片 / 共 N 片）')
     ap.add_argument('--limit', type=int, default=None)
+    ap.add_argument('--plan-path', default=None,
+                    help='覆盖生产计划路径（缺省 out_root/plan.json；'
+                         '增量补充计划传 plan_supp.json，不触碰原计划记录）')
     ap.add_argument('--verbose', action='store_true', default=True)
     args = ap.parse_args()
 
@@ -1199,7 +1203,7 @@ def main():
         merge_fm_manifest(cfg)
     elif args.phase == 'produce':
         phase_produce(cfg, worker=args.worker, limit=args.limit,
-                      verbose=args.verbose)
+                      verbose=args.verbose, plan_path=args.plan_path)
 
 
 if __name__ == '__main__':
