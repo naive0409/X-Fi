@@ -293,10 +293,11 @@ def map_imgs_for(corpus, batch, device, res=64, r_m=0.6, h_norm=3.0):
 @torch.no_grad()
 def evaluate(encoder, head, loader, device, provider, corpus, eval_perm=False,
              ordinal=False, hier=False, link_geom=False):
-    "返回 (preds, labels, ranks)。ordinal/hier 时 rank = 期望/预测人数（供 MAE）。"
+    "返回 (preds, labels, ranks, gates)。ordinal/hier 时 rank = 期望人数（MAE）；"
+    "gates = 逐窗场景门值（motion_gate 机制，其余为 None）。"
     encoder.eval()
     head.eval()
-    preds, labels, ranks = [], [], []
+    preds, labels, ranks, gates = [], [], [], []
     for batch in tqdm(loader, desc='eval'):
         csi = batch['csi'].to(device)
         perm = torch.randperm(csi.size(0), device=device) if eval_perm else None
@@ -314,8 +315,11 @@ def evaluate(encoder, head, loader, device, provider, corpus, eval_perm=False,
             pred = out.argmax(dim=1)
         preds.append(pred.cpu().numpy())
         labels.append(batch['label'].numpy())
+        g = getattr(encoder, 'last_gate', None)
+        gates.append(g.cpu().numpy()) if g is not None else None
     ranks = np.concatenate(ranks) if ranks else None
-    return np.concatenate(preds), np.concatenate(labels), ranks
+    gates = np.concatenate(gates) if gates and gates[0] is not None else None
+    return np.concatenate(preds), np.concatenate(labels), ranks, gates
 
 
 def main():
@@ -344,6 +348,26 @@ def main():
     parser.add_argument('--split', type=str, default='prod',
                         choices=['prod', 'room'],
                         help='prod=生产分层（缺省）；room=留房 loso-room（未见房间泛化）')
+    parser.add_argument('--dual-eval', action='store_true',
+                        help='D100：单次训练 + 同一模型双评测（test_seen=留房外生产分层'
+                             '留出；test_unseen=留出房间）——替代旧 prod/room 两次训练')
+    parser.add_argument('--include-classes', type=str, nargs='*', default=None,
+                        help='典型动作子集（D100 分类法，har）：缺省全 10 类；给定后仅保留'
+                             '活动在子集内的单窗，标签空间收缩为子集')
+    parser.add_argument('--room-holdout', type=int, default=None,
+                        help='留出房间数（缺省 80，同旧 room 口径）')
+    parser.add_argument('--eval-every', type=int, default=0,
+                        help='D100 收敛追踪：每 N epoch 做一次完整 test/test_unseen '
+                             '评测并写入 tfevents（Acc/test*）；0=仅训后评一次')
+    parser.add_argument('--num-workers', type=int, default=None,
+                        help='覆盖 config data.num_workers（多卡并行时按核数下调，'
+                             '避免 DataLoader worker × OMP 线程超订 CPU）')
+    parser.add_argument('--scene-fusion', type=str, default=None,
+                        choices=['concat', 'film', 'cross', 'motion_gate'],
+                        help='场景融合机制（Point 3 交互机制消融）：concat=token 拼接'
+                             '（主口径）；film=场景池化 (γ,β) 调制 CSI token；'
+                             'cross=CSI token 内容驱动地 cross-attend 场景 tokens'
+                             '（动作条件化环境读取）。缺省取 config model.scene_fusion')
     parser.add_argument('--baseline-source', type=str, default='rt',
                         choices=['rt', 'fm'],
                         help='fm=代理模型预测基线（可部署 Δ，D86；需先训练代理并 dump）')
@@ -443,13 +467,18 @@ def main():
     env_source = args.env_source or dc.get('env_source', 'xyz')
     if args.env_mat_stats:
         dc['env_mat_stats'] = args.env_mat_stats
+    _rh = (args.room_holdout if args.room_holdout is not None
+           else (80 if (args.split == 'room' or args.dual_eval) else 0))
     corpus = SionnaHarV2Corpus(task=args.task, seq_dir=dc.get('seq_dir'),
                                win_dir=dc.get('win_dir'), env_dir=dc.get('env_dir'),
                                train_frac=dc.get('train_frac', 0.85),
                                seed=cfg['seed'],
                                pc_balanced=(args.pc_balanced and args.task == 'pplcnt'),
                                delta_baseline=delta_bl,
-                               room_holdout=(80 if args.split == 'room' else 0),
+                               room_holdout=_rh,
+                               dual_eval=bool(args.dual_eval and args.task == 'har'),
+                               include_classes=(args.include_classes
+                                                if args.task == 'har' else None),
                                input_mode=input_mode, awgn_snr_db=snr_db,
                                pplid_base=bool(args.pplid_base and args.task == 'pplid'),
                                baseline_source=args.baseline_source,
@@ -484,9 +513,18 @@ def main():
               '准静态身体阴影同被移除）')
     if snr_db is not None:
         print(f'AWGN: {snr_db} dB')
-    tr, te = corpus.splits()
-    print(f'train {len(tr)} / test {len(te)} | classes {corpus.n_classes}')
-    n_workers = int(dc.get('num_workers', 4))
+    sp = corpus.splits()
+    dual = len(sp) == 3
+    if dual:
+        tr, te_seen, te_unseen = sp
+        print(f'train {len(tr)} / test_seen {len(te_seen)} / '
+              f'test_unseen {len(te_unseen)} | classes {corpus.n_classes}')
+    else:
+        tr, te = sp
+        te_seen, te_unseen = te, None
+        print(f'train {len(tr)} / test {len(te)} | classes {corpus.n_classes}')
+    n_workers = int(args.num_workers if args.num_workers is not None
+                    else dc.get('num_workers', 4))
     # 独立 shuffle/worker 生成器：数据序与增强随机种子只由 seed 决定，不随
     # 模型前向（dropout 等）消耗全局 RNG 而漂移——保证 pc vs none 等架构对照
     # 的数据序/增强序严格一致（D92b 可复现性修正）。
@@ -498,10 +536,16 @@ def main():
                               num_workers=n_workers,
                               collate_fn=sionna_har_v2_collate,
                               generator=train_gen)
-    test_loader = DataLoader(V2WindowDataset(corpus, te),
+    test_loader = DataLoader(V2WindowDataset(corpus, te_seen),
                              batch_size=dc['batch_size'], shuffle=False,
                              num_workers=n_workers,
                              collate_fn=sionna_har_v2_collate)
+    test_unseen_loader = None
+    if dual:
+        test_unseen_loader = DataLoader(V2WindowDataset(corpus, te_unseen),
+                                        batch_size=dc['batch_size'],
+                                        shuffle=False, num_workers=n_workers,
+                                        collate_fn=sionna_har_v2_collate)
 
     # ---- pplcnt 类权重（类频反权、均值 1）
     class_weights = None
@@ -521,6 +565,10 @@ def main():
     if args.scene_mode is not None:
         scene_mode = args.scene_mode
         print(f'scene_mode overridden to {scene_mode}')
+    scene_fusion = mcg.get('scene_fusion', 'concat')
+    if args.scene_fusion is not None:
+        scene_fusion = args.scene_fusion
+        print(f'scene_fusion overridden to {scene_fusion}')
     eval_scene_perm = (scene_mode == 'shuffled')   # shuffled = pc 本体 + eval 错配
     build_mode = 'pc' if scene_mode == 'shuffled' else scene_mode
     head_pool = (args.head_pool or mcg.get('head_pool', 'mean'))
@@ -556,6 +604,7 @@ def main():
                        num_heads=int(mcg['num_heads']), ffn_dim=int(mcg['ffn_dim']),
                        dropout=float(mcg.get('dropout', 0.0)),
                        scene_mode=build_mode,
+                       scene_fusion=scene_fusion,
                        n_scenarios=len(corpus.scenes),
                        n_patches=int(mcg.get('n_patches', 64)),
                        csi_channels=int(hcg['channels']),
@@ -566,7 +615,6 @@ def main():
                        pc_in_dim=({'pc_tx': 4, 'mat6': 6, 'mat7': 7,
                                    'mat8': 8}.get(env_source, 3)),
                        use_cls=(head_pool == 'cls'),
-                       scene_fusion=mcg.get('scene_fusion', 'concat'),
                        scene_tokenizer=(args.scene_tokenizer or
                                         mcg.get('scene_tokenizer', 'patch')),
                        map_in_ch=(2 if (args.use_map or dc.get('use_map', False))
@@ -744,6 +792,25 @@ def main():
             tb_writer.add_scalar('Loss/train', ep_loss / max(1, len(train_loader)),
                                  epoch + 1)
             tb_writer.add_scalar('Acc/train', correct / max(1, total), epoch + 1)
+        # ---- D100 收敛追踪：训练中周期性完整评测（last.pth 只反映终点）。
+        # 一次最大预算训练即可得到收敛曲线——无需按预算重复训练。
+        if (args.eval_every and (epoch + 1) % args.eval_every == 0) \
+                or (not args.eval_every and epoch + 1 == epochs):
+            head.eval()
+            with torch.no_grad():
+                for name, ld in (('test', test_loader),
+                                 ('test_unseen', test_unseen_loader)):
+                    if ld is None:
+                        continue
+                    ep_, el_, _, _ = evaluate(encoder, head, ld, device,
+                                           _PROVIDER, corpus,
+                                           eval_perm=eval_scene_perm,
+                                           ordinal=ordinal, hier=hier,
+                                           link_geom=args.link_geom)
+                    ea = float((ep_ == el_).mean())
+                    if tb_writer is not None:
+                        tb_writer.add_scalar(f'Acc/{name}', ea, epoch + 1)
+                    print(f'  [eval@ep{epoch + 1}] {name} acc {ea:.4f}')
 
     torch.save({'method': args.method, 'task': args.task, 'scene_mode': scene_mode,
                 'encoder_state': encoder.state_dict(),
@@ -754,10 +821,11 @@ def main():
     saved = torch.load(os.path.join(run_dir, 'last.pth'), map_location=device)
     encoder.load_state_dict(saved['encoder_state'])
     head.load_state_dict(saved['head_state'])
-    preds, labels, ranks = evaluate(encoder, head, test_loader, device,
-                                    _PROVIDER, corpus, eval_perm=eval_scene_perm,
-                                    ordinal=ordinal, hier=hier,
-                                    link_geom=args.link_geom)
+    preds, labels, ranks, gates = evaluate(encoder, head, test_loader, device,
+                                           _PROVIDER, corpus,
+                                           eval_perm=eval_scene_perm,
+                                           ordinal=ordinal, hier=hier,
+                                           link_geom=args.link_geom)
     acc = float((preds == labels).mean())
     mae = (float(np.abs(ranks - (labels + 1)).mean())
            if ranks is not None else None)          # 期望人数 vs 真实人数
@@ -779,9 +847,57 @@ def main():
           + (f' | MAE(人数) {mae:.3f}' if mae is not None else ''))
     for name, a in per_class.items():
         print(f'  {name:28s} {a:.3f} (n={int(test_cnt[list(corpus.class_names).index(name)])})')
+
+    # ---- D100 双评测：同一模型在未见房间（test_unseen）上的第二套指标
+    unseen = None
+    if test_unseen_loader is not None:
+        upreds, ulabels, uranks, ugates = evaluate(
+            encoder, head, test_unseen_loader, device, _PROVIDER, corpus,
+            eval_perm=eval_scene_perm, ordinal=ordinal, hier=hier,
+            link_geom=args.link_geom)
+        uacc = float((upreds == ulabels).mean())
+        umae = (float(np.abs(uranks - (ulabels + 1)).mean())
+                if uranks is not None else None)
+        uper_class = {}
+        for ci, name in enumerate(corpus.class_names):
+            m = ulabels == ci
+            uper_class[name] = (float((upreds[m] == ci).mean())
+                                if m.sum() else float('nan'))
+        umacro = float(np.nanmean(list(uper_class.values())))
+        ucnt = np.bincount(ulabels, minlength=corpus.n_classes)
+        umaj = float(ucnt.max() / len(ulabels))
+        ucm = np.zeros((corpus.n_classes, corpus.n_classes), dtype=int)
+        for p_, l_ in zip(upreds, ulabels):
+            ucm[l_, p_] += 1
+        gate_stats_u = None
+        if ugates is not None:
+            gate_stats_u = {cname: {'mean': round(float(ugates[ulabels == ci].mean()), 4),
+                                    'std': round(float(ugates[ulabels == ci].std()), 4)}
+                            for ci, cname in enumerate(corpus.class_names)}
+            print('  [unseen 门值均值]', {c: v['mean'] for c, v in gate_stats_u.items()})
+        unseen = {'accuracy': uacc, 'macro_acc': umacro, 'mae': umae,
+                  'majority_baseline': umaj, 'per_class_acc': uper_class,
+                  'test_class_counts': {n: int(c) for n, c in
+                                        zip(corpus.class_names, ucnt)},
+                  'confusion_matrix': ucm.tolist(), 'n_test': int(len(ulabels)),
+                  'gate_stats': gate_stats_u}
+        print(f'  [test_unseen 留出房间] overall acc {uacc:.3f} | '
+              f'macro {umacro:.3f} | majority {umaj:.3f}')
+        for name, a in uper_class.items():
+            print(f'  [unseen] {name:26s} {a:.3f} '
+                  f'(n={int(ucnt[list(corpus.class_names).index(name)])})')
     if tb_writer is not None:
         tb_writer.add_scalar('Acc/test', acc, 0)
         tb_writer.add_scalar('Acc/test_macro', macro, 0)
+        if gates is not None:
+            for ci, cname in enumerate(corpus.class_names):
+                m = labels == ci
+                if m.any():
+                    tb_writer.add_scalar(f'Gate/seen_{cname}',
+                                         float(gates[m].mean()), 0)
+        if unseen is not None:
+            tb_writer.add_scalar('Acc/test_unseen', unseen['accuracy'], 0)
+            tb_writer.add_scalar('Acc/test_unseen_macro', unseen['macro_acc'], 0)
         tb_writer.close()
 
     out_path = args.save_json or os.path.join(run_dir, 'results.json')
@@ -791,7 +907,8 @@ def main():
                    'pretrained': args.pretrained, 'head_arch': 'pool',
                    'head': args.head,
                    'mae': mae,
-                   'scene_mode': scene_mode, 'eval_scene_perm': eval_scene_perm,
+                   'scene_mode': scene_mode, 'scene_fusion': scene_fusion,
+                   'eval_scene_perm': eval_scene_perm,
                    'split': args.split,
                    'pc_balanced': bool(args.pc_balanced and args.task == 'pplcnt'),
                    'delta_baseline': delta_bl,
@@ -814,8 +931,17 @@ def main():
                    'grad_clip': grad_clip,
                    'input_mode': input_mode, 'snr_db': snr_db,
                    'transfer': {'tensors': n_transfer, 'skipped': n_skip},
-                   'n_train': len(tr), 'n_test': len(te),
+                   'dual_eval': bool(dual),
+                   'include_classes': args.include_classes,
+                   'room_holdout': int(_rh),
+                   'held_rooms': getattr(corpus, 'held_rooms', None),
+                   'n_train': len(tr),
+                   'n_test': len(te_seen),
+                   'n_test_unseen': (unseen['n_test'] if unseen else None),
                    'accuracy': acc, 'macro_acc': macro,
+                   'accuracy_unseen': (unseen['accuracy'] if unseen else None),
+                   'macro_acc_unseen': (unseen['macro_acc'] if unseen else None),
+                   'test_unseen': unseen,
                    'majority_baseline': majority,
                    'per_class_acc': per_class,
                    'test_class_counts': {n: int(c) for n, c in

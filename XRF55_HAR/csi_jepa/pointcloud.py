@@ -279,10 +279,15 @@ class PCSIJEPA(nn.Module):
           concat = 原协议 [scene; csi] 同序列；
           film   = 场景池化向量 -> (γ,β) 调制 CSI token（只变换序列，不占用 token 槽）；
           cross  = CSI token 编码后 cross-attention 读取 scene tokens（ChannelFM-GT
-                   式分模态编码 + 跨模态融合的轻量版）。"""
+                   式分模态编码 + 跨模态融合的轻量版）；
+          motion_gate = concat + 物理门控（D101 Point 3）：从 CSI 直接可算的运动
+                   统计量（时域波动/差分能量/子载波分布）→ 零初始化标量门
+                   g ∈ (0,2) 缩放场景 token（初始 = concat 行为）。film/cross
+                   负结果（D100）后的机制设计：让"环境读取强度"显式成为运动
+                   状态的函数，门值逐窗可解释（g per class 即交互方式证据）。"""
         super().__init__()
         assert scene_mode in ('pc', 'onehot', 'none')
-        assert scene_fusion in ('concat', 'film', 'cross')
+        assert scene_fusion in ('concat', 'film', 'cross', 'motion_gate')
         assert scene_tokenizer in ('patch', 'gnn')
         self.scene_mode = scene_mode
         self.scene_fusion = scene_fusion
@@ -326,6 +331,8 @@ class PCSIJEPA(nn.Module):
         self.film = None
         self.cross_attn = None
         self.cross_norm = None
+        self.motion_gate = None
+        self.last_gate = None
         if scene_mode != 'none' and scene_fusion != 'concat':
             _fs = torch.get_rng_state()
             if scene_fusion == 'film':
@@ -337,6 +344,12 @@ class PCSIJEPA(nn.Module):
                 self.cross_norm = nn.LayerNorm(dim)
                 self.cross_attn = nn.MultiheadAttention(
                     dim, num_heads, dropout=dropout, batch_first=True)
+            elif scene_fusion == 'motion_gate':
+                self.register_buffer('mf_mean', torch.zeros(5))
+                self.register_buffer('mf_var', torch.ones(5))
+                self.motion_gate = nn.Linear(5, 1)
+                nn.init.zeros_(self.motion_gate.weight)    # 初始 g≡1 = concat 行为
+                nn.init.zeros_(self.motion_gate.bias)
             torch.set_rng_state(_fs)
         # C3：坐标辐射图编码器（RNG 隔离；--use-map 时由下游传 map_img）
         self.map_net = None
@@ -364,6 +377,31 @@ class PCSIJEPA(nn.Module):
         assert self._full_view is not None, 'full_view 需要 scene_mode != none'
         return self._full_view
 
+    def _motion_feats(self, csi):
+        """部署可算的运动统计量（|CSI| 直接推导，无标签）：标准化后 5 维。
+        f1-f3（v1）：时域波动 / 差分能量 / 子载波分布宽度——编码运动量级，
+        但对 fall 失效（跌倒窗含运动爆发，快带能量高，门被错误关小）。
+        f4-f5（v2，D101 第三步）：低通姿态带（0.3s 段均值）慢变方差与最大
+        跃迁——fall/sit/stand_up 的持续贴地/缓慢姿态转移在慢带显著，
+        walk 的步态能量集中在快带——给门一条区分遮蔽型运动与接触型姿态的通路。
+        """
+        a = csi.abs() if torch.is_complex(csi) else csi
+        f1 = a.std(dim=2).mean(dim=1)                   # 窗内时域波动
+        f2 = a.diff(dim=2).abs().mean(dim=(1, 2))       # 时域差分能量
+        f3 = a.std(dim=1).mean(dim=1)                   # 子载波间分布宽度
+        K = max(1, a.size(2) // 10)                     # 低通核 ≈ 0.3s（300 帧）
+        slow = a.unfold(2, K, K).mean(dim=3)            # 慢带（0.3s 段均值）
+        f4 = slow.std(dim=2).mean(dim=1)                # 姿态带慢变方差
+        f5 = slow.diff(dim=2).abs().amax(dim=2).mean(dim=1)  # 姿态带最大跃迁
+        f = torch.stack([f1, f2, f3, f4, f5], dim=1)
+        if self.training:
+            with torch.no_grad():                       # EMA 统计（训练期更新，
+                m = f.mean(dim=0)                       # 评测期冻结 → 确定性）
+                v = f.var(dim=0, unbiased=False)
+                self.mf_mean.mul_(0.99).add_(0.01 * m)
+                self.mf_var.mul_(0.99).add_(0.01 * v)
+        return (f - self.mf_mean) / torch.sqrt(self.mf_var.clamp_min(1e-8))
+
     def forward(self, csi, token_mask=None, patches=None, center_norm=None,
                 scenario_id=None, scene_tokens=None, map_img=None):
         """token_mask: (B, 8) bool 只作用于 CSI 位置 -> (B, num_tokens, dim)。
@@ -384,6 +422,12 @@ class PCSIJEPA(nn.Module):
         if s is not None and self.scene_fusion == 'film':
             gamma, beta = self.film(s.mean(dim=1)).chunk(2, dim=-1)
             x = c * (1.0 + gamma.unsqueeze(1)) + beta.unsqueeze(1)
+        elif s is not None and self.scene_fusion == 'motion_gate':
+            g = 1.0 + torch.tanh(self.motion_gate(
+                self._motion_feats(csi)))              # (B,1) ∈ (0,2)，零初始化 g≡1
+            self.last_gate = g.detach().squeeze(-1)    # 逐窗门值（可解释性收集）
+            s = s * g.unsqueeze(-1)                    # 环境读取强度 = f(运动状态)
+            x = torch.cat([s, c], dim=1)
         elif s is not None and self.scene_fusion == 'concat':
             x = torch.cat([s, c], dim=1)
         else:

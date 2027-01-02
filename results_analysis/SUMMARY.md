@@ -279,3 +279,66 @@ ep60 train 0.0236 ≈ val 0.0248 ≈ test 0.0241（所有 set 的 ev 均 >0.995�
 4. **CE train 逐 epoch 曲线**（tfevents 合并；HAR95aug 无日志缺失）显示三类形态：正常臂 0.53→0.3-0.5 缓降；记忆臂快速跌破 0.1-0.2（"记忆拐点"，与 train CE << test CE 一致）；C5 对比臂 train 口径含 InfoNCE 项不可比。
 
 （图：`figs/fig_har_ssl_curves.png`、`fig_har_ssl_decouple.png`、`fig_har_ce_scatter.png`、`fig_har_ce_curves.png`；曲线数据 `har_loss_curves.json`。）
+
+## 十四、D100：typ8 典型子集 + 单模型双评测协议（2027-01-01）
+
+按导师反馈重构协议与分类法（论文故事线：环境引入 → 交互机理 → 交互机制增益）：
+
+**协议升级**（`sionna_har_v2_data.py` / `sionna_har_v2_downstream.py`，冒烟+主矩阵验证）：
+1. `--dual-eval`：**只训练一次**，同一模型评 test_seen（留房外生产分层留出）与 test_unseen（留出 80 房间）——替代旧 prod/room 两次训练；results.json 含 `test_unseen` 全指标块 + `held_rooms` 溯源。
+2. `--include-classes`：典型动作子集过滤。**typ8** = walk/walk_slow/jog/stand_idle/sit_down/stand_up/fall/wave（排除 type_keyboard、bend_pickup；依据公开 HAR 分类表映射，见 §十四调研）。
+3. `--eval-every N`：训练中周期完整评测（tfevents `Acc/test*`）——一次 60ep 训练即得收敛曲线，无需按预算重复训练。
+
+**主矩阵结果**（`D100_typ8_dual_汇总.xlsx`；6 臂 har_scratch 60ep cosine，单 seed）：
+
+| 臂 | seen acc | unseen acc | Δunseen |
+|---|---|---|---|
+| none | 0.694 | 0.688 | — |
+| pc | 0.688 | 0.702 | +1.3pp |
+| pc_tx | 0.680 | 0.693 | +0.5pp |
+| mat6 | 0.678 | 0.716 | +2.8pp |
+| **mat7** | **0.713** | **0.724** | **+3.6pp** |
+| mat8 | 0.687 | 0.702 | +1.3pp |
+
+1. **收敛/预算**：ep20 欠训练（比峰值低 5–11pp），峰值区 ep30–40，ep45–60 轻微过拟合尾巴（train loss 0.04–0.22）——**旧 20ep 矩阵系统性低估绝对值**；新协议预算取 40ep cosine。旧 ±3% 浮动结论在 60ep 终点仍成立（seen 口径条件化 −1.6~+1.8pp）。
+2. **mat7 双口径最优且逐类几乎全面正增益**：fall +9.7pp（seen +23.1pp！）、sit_down +5.6、walk_slow +5.0、walk +3.9——材质+Tx 锚点对"人体-环境接触型"动作增益最大。
+3. **裸 pc 的类级分化 = Point 2 直接证据**：jog +9.0pp 但 fall −7.8pp / sit_down −3.0pp——位移类受益于几何结构，接触/跌倒类被纯几何误导。mat8（+I_rx）不及 mat7：Rx 锚点冗余。
+4. **seen-unseen gap 全部转正**（none −0.6pp → 条件化 +1.1~+3.8pp）：环境信息提供房间无关的物理锚点，改善的恰是未见场景泛化——双评测协议把"泛化增益"从总体平均里分离出来。
+5. 单 seed，逐评测点波动 ±2pp；none/pc/mat7 需 2–3 种子复核（待做）。
+
+（曲线数据 `d100_curves/typ8dual_curves.json`；图 `figs/fig_d100_curves.png`、`fig_d100_delta_unseen.png`；脚本 `make_d100_xlsx.py`。）
+
+### 14.1 种子复核 + 融合消融 + 逐类 McNemar（2027-01-02 补充）
+
+**种子复核**（none/pc/mat7 × train_seed 3407/3408/3409，划分不变可配对）：
+- mat7 unseen **3/3 种子为正**（配对差 +3.6/+0.3/+1.5pp，均值 +1.8pp；mat7 自身 unseen std ±0.3pp）；seen 不稳健（+1.8/+0.0/−0.9pp）。**结论修正：材质+Tx 的价值在未见场景泛化。**
+- pc unseen +1.3/−1.3/+0.2pp——方向不一致，裸几何点云的泛化增益不稳健。
+
+**融合消融（Point 3 第一步，负结果）**：mat7 下 film −2.3pp / cross −5.2pp（unseen），逐类普遍受损（cross: walk −10 / stand_idle −10 / fall −10.7）。朴素动态融合缺少物理交互先验、丢掉 concat 直接混合通路——下一步机制设计：注入可部署物理门控（CSI 运动能量 → 环境 token 读取强度），让交互方式显式成为运动状态的函数。
+
+**逐类 McNemar**（同 test 窗口配对精确二项；`d100_mcnemar.py` → `d100_mcnemar.json`）：
+- mat7 vs none（unseen）3 种子同向类：**fall**（Δ +17.5/+3.9/+8.7pp，min_p=0.008）、**stand_up**（3/3，min_p=0.013）、wave（3/3）；jog 仅 1/3、stand_idle 0/3（none 已饱和）。
+- pc vs none 唯一 3/3 稳健类也是 fall——几何与材质对跌倒都有正贡献；其余类方向摇摆。
+- **方法论警示**：fall 在 test_unseen 仅 n=103，逐类点估计在评估实现间波动 ±5pp 以上（单 seed 评估里 pc fall 曾 −7.8pp，重评 +1.9pp）——论文逐类结论一律以配对 McNemar + 多种子同向计数为准，同时报每类 n。
+
+### 14.2 机制实现：motion_gate（Point 3 第二步，2027-01-02）
+
+**设计**（`csi_jepa/pointcloud.py` `scene_fusion='motion_gate'`）：从 CSI 直接可算的运动统计量（窗内时域波动 / 差分能量 / 子载波分布宽度，EMA 标准化，部署无标签）→ 零初始化标量门 g∈(0,2) 缩放场景 token——恒等起步（=concat 行为）。前置 sanity：接触/静态组运动能量只有位移组 0.35–0.41x（信号Nature 类均值），门控信号成立。
+
+**结果**（mat7 typ8 dual 60ep，s3407+s3408）：
+1. **门结构自发涌现且跨种子可复制**（逐类门值 Pearson r=0.997）：jog 0.18/0.34 → walk 0.39/0.55 → fall 0.66/0.88 → walk_slow/sit_down ≈1.0–1.25 → wave/stand_up 1.39–1.54 → stand_idle 1.70/1.75——与运动能量能级负相关，即模型自发学出"位移类少读环境、静态/姿态类多读"。这是"交互方式因动作而异"的模型内部直接证据（Point 2 的机制版验证）。
+2. **总体精度未超越 concat**：mgate s3407 −1.9pp（配对 p=0.05）/ s3408 −0.2pp。**因果定位**：fall 被门错误压低（跌倒窗含运动爆发 → 门值 0.63）→ fall −12.6pp（配对 p=0.024 显著）；stand_idle 被正确全开（+4.0pp，p=0.05）。运动能量门控先验对 fall 这类"瞬态接触"动作失效——运动爆发恰发生在环境信息最关键的时刻。
+3. **下一步机制设计**（第三步）：区分"遮蔽型运动"（位移类）与"接触型姿态"（fall/sit）——候选：低通姿态带能量的门控输入、逐 token 门、或遮挡感知特征（I_tx×几何）。
+
+（机制消融全家福，unseen：concat 0.724 > mgate 0.710–0.722 > film 0.701 > cross 0.672；门值表见 xlsx `门值` sheet。）
+
+### 14.3 姿态带门控 mgate2（Point 3 第三步，2027-01-02）
+
+**改动**：门控输入 3 维 → 5 维（+低通姿态带 0.3s 段均值的慢变方差、慢变最大跃迁——理论上给门一条区分"遮蔽型运动"（walk/jog，快带）与"接触型姿态"（fall/sit，慢带）的通路）。
+
+**结果**（mat7 typ8 dual，s3407/s3408）：
+1. **门结构未变**：v1↔v2 逐类门值相关 0.997，fall 门值 0.66→0.66/0.63——优化器没有使用 f4/f5（或其信息与 f1 高度冗余），"fall 被误关"未修复。
+2. **种子方差大**：mgate2 unseen s3407 −3.3pp（配对 p=0.0006 显著更差，sit_down −10.1/jog −6.6）/ s3408 **+1.3pp**（p=0.185 不显著；walk +4.5、stand_up +3.9 分散小增益，fall −3.9）。对照 mat7 concat 的 unseen 三种子几乎不动（0.7239/0.7246/0.7239）——**门控臂的种子方差是机制自身的优化不稳定**。
+3. **结论**：两代门控提供了完整的机制分析证据（门结构自学习+跨种子可复制+因果 McNemar），但"机制 → 总体涨点"尚未落地；标量运动先验门的天花板已现。
+
+**论文叙事建议**（Point 3 章节）：静态拼接（基线，类级分化）→ 朴素动态融合 film/cross（负结果：无物理偏置）→ 物理门控 motion_gate（自学习门结构 + 因果证据：关门使 fall 显著掉点）→ 当前缺口（门先验对瞬态接触类失效）与未来方向（逐 token 门、遮挡感知特征）。机制分析本身即是贡献；性能涨点留待后续版本。

@@ -81,7 +81,8 @@ class SionnaHarV2Corpus:
                  awgn_snr_db=None, pplid_base=False, baseline_source='rt',
                  env_source='xyz', link_geom=False, input_repr='amp',
                  ant_mode='all', sc_mode='full', cache_dir=None, mat_dir=None,
-                 n_rx_used=2, env_mat_stats=None):
+                 n_rx_used=2, env_mat_stats=None, dual_eval=False,
+                 include_classes=None):
         assert task in TASKS, task
         assert input_mode in ('raw', 'dev', 'detrend'), input_mode
         assert baseline_source in ('rt', 'fm'), baseline_source
@@ -106,6 +107,9 @@ class SionnaHarV2Corpus:
                                   f['std'].astype(np.float32))
         self.fm_pred_dir = os.path.join(REPO, '..', 'data', 'fm_baseline_pred')
         self.room_holdout = int(room_holdout)        # >0 = 留房划分（未见房间泛化口径）
+        self.dual_eval = bool(dual_eval)             # D100：单次训练 + seen/unseen 双评测
+        self.include_classes = (list(include_classes)
+                                if include_classes else None)   # 典型动作子集（D100 分类法）
         self.pplid_base = bool(pplid_base)           # PI 基座级标签（合并 d0/d1 抽样；剔除近重复基座）
         # 数据版本（信道装配 chver，读首个生产 meta）——channel_std 缓存名
         # 必须区分数据版本：D83b 事故 = 旧 chver3 缓存被 chver4 重跑复用，
@@ -156,7 +160,29 @@ class SionnaHarV2Corpus:
         # ---- 生产级划分（全生产一次，三任务共用同一份 test 生产集）
         rng = np.random.RandomState(seed + 17)
         tr_prods, te_prods = [], []
-        if self.room_holdout > 0:
+        if self.room_holdout > 0 and self.dual_eval:
+            # D100 单次训练双评测：留出 N 间房 = test_unseen（房间、布局全新）；
+            # 其余房间内生产分层切 train / test_seen（房间见过、轨迹未见）。
+            # 同一模型同权重复评两套 test——替代旧 prod/room 两次训练协议。
+            all_rooms = sorted({w['room'] for ws in by_prod.values() for w in ws})
+            held = set(rng.permutation(all_rooms)[:self.room_holdout].tolist())
+            te_unseen_prods = []
+            rest = OrderedDict()
+            for pid, ws in by_prod.items():
+                if ws[0]['room'] in held:
+                    te_unseen_prods.append(pid)
+                else:
+                    rest.setdefault(_prod_strat_key(ws), []).append(pid)
+            for key in sorted(rest, key=lambda k: tuple(map(str, k))):
+                ids = np.array(sorted(rest[key]))
+                ids = rng.permutation(ids)
+                k = int(round(len(ids) * train_frac))
+                tr_prods += ids[:k].tolist()
+                te_prods += ids[k:].tolist()
+            self.held_rooms = sorted(held)
+            self.test_unseen_prods = set(int(p) for p in te_unseen_prods)
+            self.test_prods = set(int(p) for p in te_prods)
+        elif self.room_holdout > 0:
             # loso-room：留出 N 间全新房间做 test（未见房间泛化口径；房间可交换，
             # 采样矩阵保证活动/人数/身份跨房间近均匀——覆盖度冒烟核验）
             all_rooms = sorted({w['room'] for ws in by_prod.values() for w in ws})
@@ -179,9 +205,18 @@ class SionnaHarV2Corpus:
 
         # ---- 任务窗口与标签
         if task == 'har':
-            keep = lambda w: w['count'] == 1
-            label = lambda w: ACTIVITIES.index(w['activities'][0])
-            self.class_names = list(ACTIVITIES)
+            if self.include_classes:
+                assert set(self.include_classes) <= set(ACTIVITIES), \
+                    f'include_classes 含未知动作: {self.include_classes}'
+                keep = lambda w: (w['count'] == 1
+                                  and w['activities'][0] in self.include_classes)
+                sidx = {c: i for i, c in enumerate(self.include_classes)}
+                label = lambda w: sidx[w['activities'][0]]
+                self.class_names = list(self.include_classes)
+            else:
+                keep = lambda w: w['count'] == 1
+                label = lambda w: ACTIVITIES.index(w['activities'][0])
+                self.class_names = list(ACTIVITIES)
         elif task == 'pplcnt':
             keep = lambda w: True
             label = lambda w: w['count'] - 1                  # 1-4 人 -> 0-3
@@ -205,6 +240,12 @@ class SionnaHarV2Corpus:
         for w in wins:
             if not keep(w):
                 continue
+            if self.dual_eval and self.room_holdout > 0:
+                sp = ('train' if w['prod'] in self.train_prods
+                      else ('test_unseen' if w['prod'] in self.test_unseen_prods
+                            else 'test_seen'))
+            else:
+                sp = 'train' if w['prod'] in self.train_prods else 'test'
             self.samples.append({'prod': w['prod'], 't0': w['t0_frame'],
                                  'room': w['room'], 'layout': w['layout'],
                                  'label': label(w),
@@ -212,8 +253,7 @@ class SionnaHarV2Corpus:
                                          if self.env_source in ('pc_tx', 'mat7', 'mat8')
                                          else f"scene_{w['room']}"),
                                  'map_key': f"{w['room']}_{w['layout']}",
-                                 'split': 'train' if w['prod'] in self.train_prods
-                                 else 'test'})
+                                 'split': sp})
         if task == 'pplcnt' and pc_balanced:
             # 生产级平衡子样：1 人窗抽到与单类多人窗同规模（train 68 / test 12 生产）
             rng_b = np.random.RandomState(seed + 23)
@@ -237,20 +277,38 @@ class SionnaHarV2Corpus:
             self.rooms = sorted({s['room'] for s in self.samples})
             self.scene_id = {f'scene_{r}': i for i, r in enumerate(self.rooms)}
             self.scenes = [{'key': f'scene_{r}'} for r in self.rooms]
-        n_tr = sum(1 for s in self.samples if s['split'] == 'train')
-        mode = f'loso-room {self.room_holdout} 间留出' if self.room_holdout > 0 \
-            else f'生产分层 {len(self.train_prods)}/{len(self.test_prods)}'
-        print(f'sionna_har_v2 {task}: {len(self.samples)} 窗 × {self.n_classes} 类 '
-              f'（train {n_tr} / test {len(self.samples) - n_tr}），'
-              f'{len(self.rooms)} 房间，划分 = {mode}')
+        n_tr = sum(1 if s['split'] == 'train' else 0 for s in self.samples)
+        n_seen = sum(1 if s['split'] == 'test_seen' else 0 for s in self.samples)
+        n_unseen = sum(1 if s['split'] == 'test_unseen' else 0 for s in self.samples)
+        n_test = len(self.samples) - n_tr
+        if self.dual_eval and self.room_holdout > 0:
+            mode = (f'双评测（留房 {self.room_holdout} → test_unseen {n_unseen} 窗；'
+                    f'留房外生产分层 → test_seen {n_seen} 窗）')
+            print(f'sionna_har_v2 {task}: {len(self.samples)} 窗 × {self.n_classes} 类 '
+                  f'（train {n_tr} / test_seen {n_seen} / test_unseen {n_unseen}），'
+                  f'{len(self.rooms)} 房间（留出 {len(getattr(self, "held_rooms", []))}），'
+                  f'划分 = {mode}')
+        else:
+            mode = f'loso-room {self.room_holdout} 间留出' if self.room_holdout > 0 \
+                else f'生产分层 {len(self.train_prods)}/{len(self.test_prods)}'
+            print(f'sionna_har_v2 {task}: {len(self.samples)} 窗 × {self.n_classes} 类 '
+                  f'（train {n_tr} / test {n_test}），'
+                  f'{len(self.rooms)} 房间，划分 = {mode}')
+        if self.include_classes:
+            print(f'include_classes（典型子集）: {self.class_names} '
+                  f'（全表 {len(ACTIVITIES)} 类）')
 
     def labels(self):
         return np.array([s['label'] for s in self.samples])
 
     def splits(self):
-        "返回 (train 下标数组, test 下标数组)。"
+        "返回 (train, test)；dual_eval 时 (train, test_seen, test_unseen)。"
         idx = np.arange(len(self.samples))
         tr = idx[np.array([s['split'] == 'train' for s in self.samples])]
+        if self.dual_eval and self.room_holdout > 0:
+            ts = idx[np.array([s['split'] == 'test_seen' for s in self.samples])]
+            tu = idx[np.array([s['split'] == 'test_unseen' for s in self.samples])]
+            return tr, ts, tu
         te = idx[np.array([s['split'] == 'test' for s in self.samples])]
         return tr, te
 

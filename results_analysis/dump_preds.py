@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'XRF55_HAR'))
 from csi_jepa.sionna_har_v2_data import (SionnaHarV2Corpus, V2WindowDataset,
                                          sionna_har_v2_collate)
 from csi_jepa.pointcloud import PCSIJEPA, PatchProvider
+import sionna_har_v2_downstream as _ds
 from sionna_har_v2_downstream import scene_tokens_for, ClsHead
 
 REPO = os.path.dirname(os.path.abspath(__file__))
@@ -34,7 +35,16 @@ def eval_save(run_dir, device, split):
         cfg = yaml.safe_load(f)
     dc, mcg, hcg = cfg['data'], cfg['model'], cfg['har_csi']
     mcg = dict(mcg)
+    # dual 协议 run 的 CLI 覆盖记录在 results.json（config dump 于覆盖前，不可信）
+    res_p = os.path.join(run_dir, 'results.json')
+    res = json.load(open(res_p)) if os.path.exists(res_p) else {}
+    include_classes = res.get('include_classes')
+    room_holdout = int(res.get('room_holdout') or 0)
+    dual = bool(res.get('dual_eval'))
+    if res.get('scene_fusion'):
+        mcg['scene_fusion'] = res['scene_fusion']
     head_pool = mcg.get('head_pool', 'mean')
+    _ds._ENV_CACHE.clear()          # D96c 变体：dump 逐 run 换 corpus，id 可能
     saved = torch.load(os.path.join(run_dir, 'last.pth'), map_location=device)
     es = saved['encoder_state']
     # 从 ckpt 还原真实架构/场景分支（config.yaml 转储于 CLI 覆盖前，不可信）
@@ -56,8 +66,15 @@ def eval_save(run_dir, device, split):
         cache_dir=dc.get('cache_dir'), mat_dir=dc.get('mat_dir'),
         env_source=env_source, env_mat_stats=dc.get('env_mat_stats'),
         n_rx_used=int(dc.get('n_rx_used', 2)),
-        room_holdout=(80 if split == 'room' else 0))
-    _, te = corpus.splits()
+        room_holdout=(room_holdout if (dual or split == 'room') else 0),
+        dual_eval=dual, include_classes=include_classes)
+    sp = corpus.splits()
+    if dual:
+        _, te_seen, te_unseen = sp
+        targets = [('seen', te_seen), ('unseen', te_unseen)]
+    else:
+        _, te = sp
+        targets = [(split, te)]
     channels = corpus.feat_channels()
     patch_c = (channels // int(hcg['grid_c']) if hcg.get('grid_c')
                else channels // 8)
@@ -81,24 +98,37 @@ def eval_save(run_dir, device, split):
 
     provider = PatchProvider(n_patches=int(mcg.get('n_patches', 64)),
                              patch_size=int(mcg.get('patch_size', 32)))
-    loader = DataLoader(V2WindowDataset(corpus, te),
-                        batch_size=dc.get('batch_size', 64), shuffle=False,
-                        num_workers=dc.get('num_workers', 4),
-                        collate_fn=sionna_har_v2_collate)
-    preds, labels = [], []
-    for batch in loader:
-        csi = batch['csi'].to(device)
-        s = scene_tokens_for(encoder, provider, corpus, batch, device)
-        z = encoder(csi, scene_tokens=s)
-        preds.append(head(z).argmax(dim=1).cpu().numpy())
-        labels.append(batch['label'].numpy())
-    out = os.path.join(run_dir, f'preds_{split}.npz')
-    np.savez(out, preds=np.concatenate(preds),
-             labels=np.concatenate(labels))
-    p, y = np.concatenate(preds), np.concatenate(labels)
-    print(f'{os.path.basename(run_dir)}: acc {float((p == y).mean()):.4f} '
-          f'-> {out}', flush=True)
-    return out
+    outs = []
+    for tname, idx in targets:
+        loader = DataLoader(V2WindowDataset(corpus, idx),
+                            batch_size=dc.get('batch_size', 64), shuffle=False,
+                            num_workers=dc.get('num_workers', 4),
+                            collate_fn=sionna_har_v2_collate)
+        preds, labels, gates = [], [], []
+        for batch in loader:
+            csi = batch['csi'].to(device)
+            s = scene_tokens_for(encoder, provider, corpus, batch, device)
+            z = encoder(csi, scene_tokens=s)
+            preds.append(head(z).argmax(dim=1).cpu().numpy())
+            labels.append(batch['label'].numpy())
+            g = getattr(encoder, 'last_gate', None)
+            if g is not None:
+                gates.append(g.cpu().numpy())
+        out = os.path.join(run_dir, f'preds_{tname}.npz')
+        extra = {'gates': np.concatenate(gates)} if gates else {}
+        np.savez(out, preds=np.concatenate(preds),
+                 labels=np.concatenate(labels), **extra)
+        p, y = np.concatenate(preds), np.concatenate(labels)
+        print(f'{os.path.basename(run_dir)}[{tname}]: '
+              f'acc {float((p == y).mean()):.4f} -> {out}', flush=True)
+        outs.append(out)
+    return outs
+
+
+def _is_dual(rd):
+    res_p = os.path.join(rd, 'results.json')
+    return bool(json.load(open(res_p)).get('dual_eval')) \
+        if os.path.exists(res_p) else False
 
 
 def main():
@@ -114,8 +144,9 @@ def main():
     for run in args.runs:
         rd = os.path.join(os.path.dirname(REPO), 'XRF55_HAR',
                           'har_eval_results', run)
-        outp = os.path.join(rd, f'preds_{args.split}.npz')
-        if os.path.exists(outp):
+        done = {('preds_seen.npz', 'preds_unseen.npz') if _is_dual(rd)
+                else (f'preds_{args.split}.npz',)}
+        if all(os.path.exists(os.path.join(rd, f)) for f in list(done)[0]):
             print(run, '已存在，跳过')
             continue
         eval_save(rd, device, args.split)
