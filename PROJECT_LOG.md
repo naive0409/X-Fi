@@ -2502,3 +2502,36 @@ Map_room515/map.pcd（68,089 点 xyz+intensity，真实扫描无材质）→ `xy
 3. **ctr×强环境列 = 过拟合陷阱**（pctx_ctr train 0.989 / mat8_ctr train 0.996，test −2.9/−5.1pp）——对比对齐压力 + 高维环境列在 14532 窗规模上必然过拟合；ctr 只适合裸 pc（金凤花配置再次确认）。
 4. **room 最终排序**：pc 0.6876 > none_map 0.6792 ≈ pc_ctr 0.6781 > gnn 0.6748 ≈ mat8 0.6734 > none 0.6686 > pc_map 0.6644 >> ctr×强列 0.62–0.64。**实用结论：未见场景条件化用普通 xyz 点云即可（+1.90pp），任何"增强"（材质/辐射列/图/ctr）在 room 上均无叠加价值。**
 5. **两场景对称终局**：seen（prod）xyz=零、pc_ctr +1.81 唯一有效；unseen（room）xyz +1.90 最佳、ctr 无叠加。**"环境点云对 HAR 有效，但增益模式由场景见没见过决定"**——这是可写进论文的完整机制刻画（配合定位域 loc_v3 mat7 未见场景 −24% 的互证）。
+
+### 13.28 D101 语料补充生产：fall 类×环境覆盖均衡增量（2027-01-02，生成机执行）
+
+**任务**（人工指示）：pull 到 927a903 后执行增量计划生产——`har_supp_plan.py`
+生成/校验 plan_supp.json → 12 worker `--phase produce --plan-path` 并行生产 →
+验收 → 数据回传训练机（bulk 通道，不走 git）。
+
+**计划校验**：`har_supp_plan.py --config har_esp32_v3.yaml --dataset
+sionna_har_dataset_v3` 确定性输出 **1512 个 fall 生产、seq_id 3756..5267**（seed
+20260102；fall 504→2016 窗目标），与仓库捆绑 `plan_supp_v3bal.json` **逐 spec
+相等**；LPT 12 worker 负载 1.97h/worker。补充实例 800 个 (room,layout)（400 房
+全在库、仅 7 实例需懒解基线），分层按"该类现有覆盖数升序"循环选实例（打破
+类↔房间绑定为首要目的）。
+
+**生产**：12 worker（K%2 分卡，共享 GPU 上有他人进程 ~16GB，fast 路径不适用——
+新生产全量烘焙+解析装配，CPU 为主）wall **1.1 h**（worker 1.07–1.11h，126 生产
+/worker）；唯一异常 prod_04194（drjit while_loop 瞬时错误，GPU0 重跑 worker6
+0.01h 补齐）。**未跑 `--plan`**（原 plan.json 未动）；prod_00000..03755 未触碰
+（目录数 3756、windows 数逐位核对）。
+
+**验收（全量扫描 1512）**：
+- prod_03756..05267 目录齐备（meta.json + csi.npz + body_points/joints）；
+- 形状/类型/有限性：**(300,7,4,256) c64 全过、无 NaN/Inf**（fall 事件对齐
+  300 帧、每生产 1 窗）；活动分布 fall×1512；`spec_fp` chver=5、`rf` 块与
+  主库一致（fc 5.5e9 / 256 / ula 4 / patch_diffuse）；
+- QC 记录项：**人体入地 ×870（57.5%）**——与主库 fall 组 58.1%（293/504）同源
+  同性质（fall 躺地 clip 固有 −0.09~−0.11 m，标签有效），非回归；PASS 642；
+- **窗索引**：`windows/w_*.jsonl` 追加 1512 行 → 全库 24,801 行 / 去重
+  **24,780 = 23,268 + 1,512**（21 行历史重复与主库相同）；**fall 窗 2016**
+  达标；磁盘 +23 GB（全库 ~246 GB）。
+
+**回传清单（bulk 通道，不进 git）**：`productions/prod_03756..05267/`（1512 目录）
++ `windows/w_*.jsonl` + `plan_supp.json` + 更新后的数据集 README。
