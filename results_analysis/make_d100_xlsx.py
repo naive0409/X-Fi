@@ -304,7 +304,8 @@ if all(res[k] is not None for k in ['none', 'pc', 'mat7']):
 # ===== Sheet3c: 融合消融 =====
 _fus = {f: _load(f'D100_typ8dual_mat7_{f}_e60' if f not in ('concat',)
                  else 'D100_typ8dual_mat7_e60')
-        for f in ['concat', 'film', 'cross', 'mgate', 'mgate2']}
+        for f in ['concat', 'film', 'cross', 'mgate', 'mgate2', 'tgate']}
+_fus['tgate_s8'] = _load('D100_typ8dual_mat7_tgate_s3408')
 _s8 = _load('D100_typ8dual_mat7_mgate_s3408')
 if all(v is not None for v in _fus.values()):
     ws5c = wb.create_sheet('融合消融')
@@ -323,7 +324,7 @@ if all(v is not None for v in _fus.values()):
     style_block(ws5c, 4, 1, 5, 0)
     r = 5
     b_u = _fus['concat']['accuracy_unseen']
-    for f in ['concat', 'film', 'cross', 'mgate']:
+    for f in ['concat', 'film', 'cross', 'mgate', 'mgate2']:
         d = _fus[f]
         for j, v in enumerate([f, round(d['accuracy'], 4),
                                round(d['accuracy_unseen'], 4),
@@ -333,12 +334,36 @@ if all(v is not None for v in _fus.values()):
             if j:
                 ws5c.cell(r, 1 + j).number_format = '+0.0000;-0.0000;0.0000'
         r += 1
-    if _s8:
-        ws5c.cell(r, 1, 'mgate·s3408')
-        for j, v in enumerate([round(_s8['accuracy'], 4),
-                               round(_s8['accuracy_unseen'], 4),
-                               round(_s8['macro_acc_unseen'], 4),
-                               round(_s8['accuracy_unseen'] - b_u, 4)]):
+    if _fus.get('tgate'):
+        ws5c.cell(r, 1, 'token_gate')
+        d = _fus['tgate']
+        for j, v in enumerate([round(d['accuracy'], 4),
+                               round(d['accuracy_unseen'], 4),
+                               round(d['macro_acc_unseen'], 4),
+                               round(d['accuracy_unseen'] - b_u, 4)]):
+            ws5c.cell(r, 2 + j, v)
+            ws5c.cell(r, 2 + j).number_format = '+0.0000;-0.0000;0.0000'
+        r += 1
+    if _fus.get('tgate_s8'):
+        ws5c.cell(r, 1, 'token_gate·s3408')
+        d = _fus['tgate_s8']
+        for j, v in enumerate([round(d['accuracy'], 4),
+                               round(d['accuracy_unseen'], 4),
+                               round(d['macro_acc_unseen'], 4),
+                               round(d['accuracy_unseen'] - b_u, 4)]):
+            ws5c.cell(r, 2 + j, v)
+            ws5c.cell(r, 2 + j).number_format = '+0.0000;-0.0000;0.0000'
+        r += 1
+    for lbl, run in [('mgate·s3408', 'D100_typ8dual_mat7_mgate_s3408'),
+                     ('mgate2·s3408', 'D100_typ8dual_mat7_mgate2_s3408')]:
+        d2 = _load(run)
+        if not d2:
+            continue
+        ws5c.cell(r, 1, lbl)
+        for j, v in enumerate([round(d2['accuracy'], 4),
+                               round(d2['accuracy_unseen'], 4),
+                               round(d2['macro_acc_unseen'], 4),
+                               round(d2['accuracy_unseen'] - b_u, 4)]):
             ws5c.cell(r, 2 + j, v)
             ws5c.cell(r, 2 + j).number_format = '+0.0000;-0.0000;0.0000'
         r += 1

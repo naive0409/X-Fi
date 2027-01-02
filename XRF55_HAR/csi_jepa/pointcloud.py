@@ -287,7 +287,8 @@ class PCSIJEPA(nn.Module):
                    状态的函数，门值逐窗可解释（g per class 即交互方式证据）。"""
         super().__init__()
         assert scene_mode in ('pc', 'onehot', 'none')
-        assert scene_fusion in ('concat', 'film', 'cross', 'motion_gate')
+        assert scene_fusion in ('concat', 'film', 'cross', 'motion_gate',
+                                'token_gate')
         assert scene_tokenizer in ('patch', 'gnn')
         self.scene_mode = scene_mode
         self.scene_fusion = scene_fusion
@@ -332,6 +333,7 @@ class PCSIJEPA(nn.Module):
         self.cross_attn = None
         self.cross_norm = None
         self.motion_gate = None
+        self.token_gate = None
         self.last_gate = None
         if scene_mode != 'none' and scene_fusion != 'concat':
             _fs = torch.get_rng_state()
@@ -350,6 +352,15 @@ class PCSIJEPA(nn.Module):
                 self.motion_gate = nn.Linear(5, 1)
                 nn.init.zeros_(self.motion_gate.weight)    # 初始 g≡1 = concat 行为
                 nn.init.zeros_(self.motion_gate.bias)
+            elif scene_fusion == 'token_gate':
+                # GMU/ODConv 式：门由 [CSI 内容池化; 运动统计量] 联合生成，
+                # 逐环境 patch 一个门值；零初始化 → 初始 g≡1（=concat 行为）
+                self.register_buffer('mf_mean', torch.zeros(5))
+                self.register_buffer('mf_var', torch.ones(5))
+                self.token_gate = nn.Linear(dim + 5, int(n_patches))
+                # n_scene_tokens 在其后才赋值，此处两者恒等（pc/onehot 均为 n_patches）
+                nn.init.zeros_(self.token_gate.weight)
+                nn.init.zeros_(self.token_gate.bias)
             torch.set_rng_state(_fs)
         # C3：坐标辐射图编码器（RNG 隔离；--use-map 时由下游传 map_img）
         self.map_net = None
@@ -427,6 +438,13 @@ class PCSIJEPA(nn.Module):
                 self._motion_feats(csi)))              # (B,1) ∈ (0,2)，零初始化 g≡1
             self.last_gate = g.detach().squeeze(-1)    # 逐窗门值（可解释性收集）
             s = s * g.unsqueeze(-1)                    # 环境读取强度 = f(运动状态)
+            x = torch.cat([s, c], dim=1)
+        elif s is not None and self.scene_fusion == 'token_gate':
+            f = self._motion_feats(csi)
+            gate_in = torch.cat([c.mean(dim=1), f], dim=1)   # 内容主导 + 物理辅助
+            g = 1.0 + torch.tanh(self.token_gate(gate_in))   # (B, n_scene)
+            self.last_gate = g.detach()                      # 逐 patch 门矩阵
+            s = s * g.unsqueeze(-1)
             x = torch.cat([s, c], dim=1)
         elif s is not None and self.scene_fusion == 'concat':
             x = torch.cat([s, c], dim=1)

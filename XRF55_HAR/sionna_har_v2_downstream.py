@@ -316,7 +316,8 @@ def evaluate(encoder, head, loader, device, provider, corpus, eval_perm=False,
         preds.append(pred.cpu().numpy())
         labels.append(batch['label'].numpy())
         g = getattr(encoder, 'last_gate', None)
-        gates.append(g.cpu().numpy()) if g is not None else None
+        if g is not None:
+            gates.append(g.cpu().numpy())
     ranks = np.concatenate(ranks) if ranks else None
     gates = np.concatenate(gates) if gates and gates[0] is not None else None
     return np.concatenate(preds), np.concatenate(labels), ranks, gates
@@ -363,7 +364,7 @@ def main():
                         help='覆盖 config data.num_workers（多卡并行时按核数下调，'
                              '避免 DataLoader worker × OMP 线程超订 CPU）')
     parser.add_argument('--scene-fusion', type=str, default=None,
-                        choices=['concat', 'film', 'cross', 'motion_gate'],
+                        choices=['concat', 'film', 'cross', 'motion_gate', 'token_gate'],
                         help='场景融合机制（Point 3 交互机制消融）：concat=token 拼接'
                              '（主口径）；film=场景池化 (γ,β) 调制 CSI token；'
                              'cross=CSI token 内容驱动地 cross-attend 场景 tokens'
@@ -871,9 +872,19 @@ def main():
             ucm[l_, p_] += 1
         gate_stats_u = None
         if ugates is not None:
-            gate_stats_u = {cname: {'mean': round(float(ugates[ulabels == ci].mean()), 4),
-                                    'std': round(float(ugates[ulabels == ci].std()), 4)}
-                            for ci, cname in enumerate(corpus.class_names)}
+            gate_stats_u = {}
+            for ci, cname in enumerate(corpus.class_names):
+                m = ulabels == ci
+                gu = ugates[m]
+                if gu.ndim == 2:
+                    gate_stats_u[cname] = {
+                        'mean': round(float(gu.mean()), 4),
+                        'std': round(float(gu.std()), 4),
+                        'per_token': [round(float(gu[:, t].mean()), 4)
+                                      for t in range(gu.shape[1])]}
+                else:
+                    gate_stats_u[cname] = {'mean': round(float(gu.mean()), 4),
+                                           'std': round(float(gu.std()), 4)}
             print('  [unseen 门值均值]', {c: v['mean'] for c, v in gate_stats_u.items()})
         unseen = {'accuracy': uacc, 'macro_acc': umacro, 'mae': umae,
                   'majority_baseline': umaj, 'per_class_acc': uper_class,
